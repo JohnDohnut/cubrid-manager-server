@@ -19,7 +19,7 @@
 # Each call prints its result between "@@BEGIN" and "@@END <status>", so text from login files does not mix in.
 
 {
-SCRIPT_VERSION=5.0.0
+SCRIPT_VERSION=5.0.0-20261130.1  # bump the last part whenever this file changes (build identifier)
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -515,13 +515,14 @@ is_d_path() { local p; for p in $(d_paths); do [ "$1" = "$p" ] && return 0; done
 holds_d_path() { local p; for p in $(d_paths); do [[ $p == "$1"/* ]] && return 0; done; return 1; }
 under_backup() { [[ $1 == */ha_add_nodes_backup/$JOB || $1 == */ha_add_nodes_backup/$JOB/* || $1 == */ha_add_nodes_backup/$JOB.preflight || $1 == */ha_add_nodes_backup/$JOB.preflight/* ]]; }
 is_marked() { [[ $1 == *".ha_add_nodes_$JOB" ]]; }
-is_copy_dir() {
-  local b n
+is_copy_dir() {   # <copy base>/<HA database>_<node of ha_node_list or ha_replica_list>
+  local b n db x
   b=$(copy_base); [[ $1 == "$b"/* ]] || return 1
   n=${1#"$b"/}; [[ $n == */* ]] && return 1
-  local db
-  for db in $(ha_dbs) $(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null); do
-    [[ $n == "${db}_"* ]] && valid_name "${n#"${db}"_}" && return 0
+  for db in $(ha_dbs); do
+    for x in $(awk -F= '/^[ \t]*ha_(node|replica)_list[ \t]*=/ { v = $2; sub(/^[^@]*@/, "", v); gsub(/[ \t]/, "", v); gsub(/:/, " ", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null); do
+      [ "$n" = "${db}_$x" ] && return 0
+    done
   done
   return 1
 }

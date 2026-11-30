@@ -378,7 +378,7 @@ fail() { FAIL_CODE=$1; FAIL_MSG=$2; return 1; }
 # edits, reads) finish at once on the node: no answer means the connection is gone, and the job rolls back.
 may_still_run() {
   case $1 in
-    restore|first_copylog|cubrid|ha_start|ha_stop|server_start|server_ensure|server_stop|master_down|master_start|reload|repl) return 0 ;;
+    restore|first_copylog|backup|ha_start|ha_stop|server_start|server_ensure|server_stop|server_stop_ensure|master_down|master_start|reload|reload_ensure|repl|repl_stop_ensure) return 0 ;;
   esac
   return 1
 }
@@ -537,7 +537,7 @@ st_precheck() {
   on_node "$L" 60 0 free "$BK_PATH"
   free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
   JOB[backup_bytes]=$need
-  [ "${free:-0}" -gt "$need" ] || { fail precheck_failed "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
+  [ "${free:-0}" -gt "$need" ] || { fail no_room "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
   for i in "${!EX_HOST[@]}"; do NODE_LOCAL[${EX_HOST[$i]}]=0; done
   for i in "${!NEW_HOST[@]}"; do NODE_LOCAL[${NEW_HOST[$i]}]=0; done
   log "this server: $L ($LOCAL_STATE), CUBRID $VERSION, databases ${D[*]}, case $CASE_NO"
@@ -598,27 +598,40 @@ node_login_check() {
     return 1
   fi
   discover_cubrid "$h" || { fail cubrid_not_found "$h: CUBRID was not found for this account ($(one_line "$OUT"))"; return 1; }
-  on_node "$h" 60 0 version
-  if [ "$NO_RESULT" = 1 ]; then
-    if [ "$RC" = 127 ] || [[ $OUT == *"No such file"* ]]; then
-      fail node_script_missing "$h: ${N_CUBRID[$h]}/share/cms/ha_node.sh is missing (the CUBRID package with the manager is needed)"
-    elif [ "$CONN_LOST" = 1 ]; then fail connection_lost "$h: $OUT"
-    else fail ssh_failed "$h: $OUT"
-    fi
-    return 1
+  # the node script is checked before it runs (its own report could be made up): hash, version line and the
+  # owner and mode of the file, of every folder above it (real path) and of the folder that holds a link to it
+  local v f="${N_CUBRID[$h]}/share/cms/ha_node.sh"
+  v=$(timeout 60 ssh -F "$SSH_CONFIG" -T "$h" 'sh -s' 2>&1 <<READ
+f='$f'
+[ -f "\$f" ] || { echo "@@MISSING"; exit 0; }
+r=\$(readlink -f "\$f")
+echo "SCRIPT_VERSION=\$(sed -n 's/^SCRIPT_VERSION=//p' "\$r" | head -1)"
+echo "SELF_SHA256=\$(sha256sum "\$r" | cut -d' ' -f1)"
+echo "ME_UID=\$(id -u)"
+o=\$(stat -c %u "\$r"); on=\$(getent passwd "\$o" | cut -d: -f1); g=\$(getent passwd "\$o" | cut -d: -f4)
+echo "OWNER_GID=\$g"
+echo "GROUP_OTHERS=\$( { getent group "\$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "\$on"; getent passwd | awk -F: -v g="\$g" -v o="\$o" '\$4 == g && \$3 != o { print \$1 }'; } | sed '/^\$/d' | sort -u | tr '\n' ' ')"
+for p0 in "\$r" "\$f"; do
+  p=\$p0
+  while :; do echo "PERM \$(stat -c '%u %g %a' "\$p" 2>/dev/null) \$p"; [ "\$p" = / ] && break; p=\$(dirname "\$p"); done
+done
+READ
+)
+  if [[ $v == *"@@MISSING"* ]]; then
+    fail node_script_missing "$h: $f is missing (the CUBRID package with the manager is needed)"; return 1
   fi
-  local v=$OUT sv sh sv_l me
-  sv=$(kv "$v" SCRIPT_VERSION); sh=$(kv "$v" SELF_SHA256); me=$(kv "$v" ME)
+  local sv sh sv_l
+  sv=$(kv "$v" SCRIPT_VERSION); sh=$(kv "$v" SELF_SHA256)
   sv_l=$(sed -n 's/^SCRIPT_VERSION=//p' "$NODE_SCRIPT_L" | head -1)
+  [ -n "$sh" ] || { fail ssh_failed "$h: cannot read the node script ($(one_line "$v" | tail -c 200))"; return 1; }
   if [ -n "$NODE_SHA" ] && [ "$sh" != "$NODE_SHA" ]; then
     if [ "$sv" != "$sv_l" ]; then fail node_script_version_mismatch "$h: its node script is version $sv, this server's $sv_l"
     else fail node_script_tampered "$h: its node script differs from the package's (sha256 $sh)"
     fi
     return 1
   fi
-  # the file and every folder up to / : owned by the account or root; no other write; group write only when the
-  # group is the script owner's primary group with nobody else in it (getent sees the local accounts and what the
-  # name service lists)
+  # owned by the account or root; no other write; group write only when the group is the script owner's primary
+  # group with nobody else in it (getent sees the local accounts and what the name service lists)
   local uid gid mode path bad="" muid og others
   muid=$(kv "$v" ME_UID); og=$(kv "$v" OWNER_GID); others=$(kv "$v" GROUP_OTHERS)
   while read -r _ uid gid mode path; do
@@ -628,7 +641,7 @@ node_login_check() {
     if (( 8#${mode: -2:1} & 2 )); then
       if [ "$gid" != "$og" ] || [ -n "${others// /}" ]; then bad+="$path is writable by its group (chmod g-w $path); "; fi
     fi
-  done < <(printf '%s\n' "$v" | grep '^PERM ')
+  done < <(printf '%s\n' "$v" | grep '^PERM ' | sort -u)
   [ -z "$bad" ] || { fail node_script_unsafe "$h: others can change the node script: $bad"; return 1; }
   return 0
 }
@@ -740,6 +753,8 @@ action_for() {
     command_failed) echo "See the command and its message on the node" ;;
     transfer_failed) echo "Check the network and the room on the receiving node" ;;
     precheck_failed) echo "See the message" ;;
+    no_room) echo "Make room on that node or give another folder (backup_path / remote_backup_path)" ;;
+    not_writable) echo "Give the account write permission there or another folder" ;;
     no_response) echo "Check on the node whether the command still runs" ;;
     no_answer) echo "Check the network and the node" ;;
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
@@ -767,7 +782,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     if [[ $OUT != OK* ]]; then
       read -r _ path anc <<< "$OUT"
       pf_note "$L" "$BK_PATH" not_writable "${anc:-$OUT} is not writable"
-      fail precheck_failed "cannot write $BK_PATH ($(one_line "$OUT"))"
+      fail not_writable "cannot write $BK_PATH ($(one_line "$OUT"))"
       return 1
     fi
     return 0
@@ -793,7 +808,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     bad=1
   done <<< "$wout"
   if [ $bad = 1 ]; then
-    fail precheck_failed "$h cannot write: $(printf '%s\n' "$wout" | awk '$1 == "NO" { printf "%s (%s is not writable) ", $2, $3 }')"
+    fail not_writable "$h cannot write: $(printf '%s\n' "$wout" | awk '$1 == "NO" { printf "%s (%s is not writable) ", $2, $3 }')"
     return 1
   fi
   # room: the backup arrives, then the restore writes about the same again
@@ -801,7 +816,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   p=$(printf '%s\n' "$wout" | awk -v r="$r" '$1 == "OK" && $2 == r { print $3 }')
   if [ "${p:-0}" -le "$need" ]; then
     pf_note "$h" "$r" no_room "${p:-0} bytes free, about $need needed"
-    fail precheck_failed "$h: not enough room for the backup under $r (${p:-0} bytes free, about $need needed)"
+    fail no_room "$h: not enough room for the backup under $r (${p:-0} bytes free, about $need needed)"
     return 1
   fi
   # a small transfer into a folder of its own, removed again
@@ -1304,6 +1319,14 @@ write_changes() {   # write_changes <failed step no>
       repl) kk=process pp="replication from ${a[1]}" dd="started" ;;
       *) kk=other pp="${a[*]}" dd=$kind ;;
     esac
+    # S11 records how to bring back cub_master and the other databases ahead of time (they stop at S15)
+    if [ "${S_ID[$((step - 1))]:-}" = new_config ] && { [ "$kind" = master_start ] || [ "$kind" = server_start ]; }; then
+      local j started=0
+      for j in "${!S_ID[@]}"; do
+        [ "${S_ID[$j]}" = new_ha_start ] && [ "${S_NODE[$j]}" = "$h" ] && [ "${S_STATE[$j]}" != pending ] && started=1
+      done
+      [ $started = 1 ] || continue
+    fi
     [ "$step" = "$1" ] && dd+=" (may not have happened: the job stopped in this step)"
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$h" "${S_STAGE[$((step - 1))]:-}" "${S_ID[$((step - 1))]:-}" "$kk" "$pp" "$(one_line "$dd")" >> "$tmp"
   done < <(grep '^U' "$UNDO")
@@ -1636,7 +1659,7 @@ fi
 S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
 steps_write
 if ! st_precheck; then
-  JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[case]=$CASE_NO
+  JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[case]=$CASE_NO; JOB[error_action]=$(action_for "$FAIL_CODE")
   step_set 0 failed "$FAIL_MSG"
   finish fail
 fi
@@ -1657,7 +1680,7 @@ for i in "${!S_ID[@]}"; do
   else
     [ -n "${S_NODE[$i]}" ] && nc_set "${S_NODE[$i]}" "$FAIL_CODE" "$FAIL_MSG"
     step_set "$i" failed "$FAIL_MSG"
-    JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail
+    JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail
   fi
 done
 write_plan
