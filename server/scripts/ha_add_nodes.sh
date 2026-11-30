@@ -809,7 +809,7 @@ action_for() {
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
-    undo_write_failed) echo "Make room for the job folder on this server" ;;
+    undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
     *) echo "See the message" ;;
   esac
 }
@@ -1808,7 +1808,7 @@ for i in "${!S_ID[@]}"; do
     else FAIL_CODE=ssh_failed
     fi
   fi
-  [ "$UNDO_FAILED" = 1 ] && { FAIL_CODE=undo_write_failed; FAIL_MSG="cannot write the undo log $UNDO: $FAIL_MSG"; }
+  [ "$UNDO_FAILED" = 1 ] && { FAIL_CODE=undo_write_failed; FAIL_MSG="cannot write the undo log $UNDO (the list of changes may be incomplete): $FAIL_MSG"; }
   case $FAIL_CODE in no_response|connection_lost|ssh_failed|undo_write_failed|master_changed) ;; *)
     [ "$CANCEL" = 1 ] && { FAIL_CODE=cancelled; FAIL_MSG="cancelled during ${S_ID[$i]}${FAIL_MSG:+ ($FAIL_MSG)}"; } ;;
   esac
