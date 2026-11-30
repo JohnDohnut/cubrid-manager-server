@@ -19,6 +19,9 @@
 #   ha_watch.sh --ssh-config <file> --cp-dir <folder> -- <ha_add_nodes.sh arguments...>
 # A cancel goes to the script's pid (job file), not to this shell.
 
+# the manager runs this file from fd 4 (the descriptor it hashed): not passed on
+exec 4<&- 2>/dev/null
+
 main() {
   local cfg="" cp="" pid h
   while [ $# -gt 0 ]; do

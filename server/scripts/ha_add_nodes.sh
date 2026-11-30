@@ -28,7 +28,8 @@
 #     --backup-path <path>            the backup goes under <path>/ha_add_nodes_backup (default <path>: $CUBRID_DATABASES)
 #     --remote-backup-path <path>     the same on the new nodes (default: their $CUBRID_DATABASES)
 #     --ha-group <name> --ha-port-id <port>   (single server) HA group name (default cubrid) and port (59901)
-#     --rollback-convert              on failure after the promotion, go back to a single server as well
+#     --auto-rollback                 on failure or cancel, undo what the job changed (off: stop there and report)
+#     --rollback-convert              (with an undo) after the promotion, go back to a single server as well
 #     --no-start-ha                   prepare the new nodes but do not start HA on them
 #     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
 #
@@ -95,7 +96,7 @@ usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-c
 ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
-CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1
+CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -115,6 +116,7 @@ while [ $# -gt 0 ]; do
     --ha-group) HA_GROUP=$2; shift 2 ;;
     --ha-port-id) HA_PORT_ID=$2; shift 2 ;;
     --rollback-convert) ROLLBACK_CONVERT=1; shift ;;
+    --auto-rollback) AUTO_ROLLBACK=1; shift ;;
     --no-start-ha) START_HA=0; shift ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -568,6 +570,17 @@ node_path() {   # node_path <host> <path>
 rbk_root() { local b=${RBK_PATH:-${N_CUBDB[$1]}}; b=${b%/}; [[ $b == */ha_add_nodes_backup ]] || b+=/ha_add_nodes_backup; printf '%s' "$b"; }
 all_names() { printf '%s ' "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; }
 
+# stale_copies <existing host>: a log copy folder <db>_<new slave> left by an earlier node of that name. Its applied
+# position stays in the database (db_ha_apply_info) and the new slave would be read from that old position.
+stale_copies() {
+  local h=$1 x db p=() found
+  for x in "${NEW_SLAVES[@]}"; do for db in "${D[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done; done
+  [ ${#p[@]} -eq 0 ] && return 0
+  on_node "$h" 60 0 exists "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders"; return 1; }
+  found=$(printf '%s\n' "$OUT" | sed -n 's/^EXISTS //p' | tr '\n' ' ')
+  [ -z "$found" ] || { fail stale_copy_folder "$h: replication data of an earlier node with the same name remains: $found"; return 1; }
+}
+
 # node_login_check <host>: the shell first, then $CUBRID, then the node script (missing, other version, changed,
 # loosely owned), each with its own error code
 node_login_check() {
@@ -603,14 +616,19 @@ node_login_check() {
     fi
     return 1
   fi
-  # the file and every folder up to / : owned by the account or root, no group or other write
-  local owner mode path bad=""
-  while read -r _ owner mode path; do
+  # the file and every folder up to / : owned by the account or root; no other write; group write only when the
+  # group is the script owner's primary group with nobody else in it (getent sees the local accounts and what the
+  # name service lists)
+  local uid gid mode path bad="" muid og others
+  muid=$(kv "$v" ME_UID); og=$(kv "$v" OWNER_GID); others=$(kv "$v" GROUP_OTHERS)
+  while read -r _ uid gid mode path; do
     [ -n "$path" ] || continue
-    if { [ "$owner" != "$me" ] && [ "$owner" != root ]; } || (( (8#${mode: -2:1} & 2) || (8#${mode: -1} & 2) )); then
-      bad+="$path ($owner $mode) "
+    if [ "$uid" != "$muid" ] && [ "$uid" != 0 ]; then bad+="$path is owned by uid $uid; "; continue; fi
+    (( 8#${mode: -1} & 2 )) && { bad+="$path is writable by others (chmod o-w $path); "; continue; }
+    if (( 8#${mode: -2:1} & 2 )); then
+      if [ "$gid" != "$og" ] || [ -n "${others// /}" ]; then bad+="$path is writable by its group (chmod g-w $path); "; fi
     fi
-  done < <(printf '%s\n' "$v" | grep '^OWNER ')
+  done < <(printf '%s\n' "$v" | grep '^PERM ')
   [ -z "$bad" ] || { fail node_script_unsafe "$h: others can change the node script: $bad"; return 1; }
   return 0
 }
@@ -643,6 +661,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
       [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$h: $db is not standby ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
     done
     N_COPYBASE[$h]=$(kv "$info" HA_COPY_LOG_BASE); N_COPYBASE[$h]=${N_COPYBASE[$h]:-${N_CUBDB[$h]}}
+    stale_copies "$h" || return 1
   else
     # a new node must not be in an HA setup (another group would lose this node)
     local ham hnl hrl hb ham_on ni=${NODE_INFO[$h]}
@@ -717,6 +736,17 @@ action_for() {
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
+    cancelled) echo "Nothing was undone; see the changes so far" ;;
+    command_failed) echo "See the command and its message on the node" ;;
+    transfer_failed) echo "Check the network and the room on the receiving node" ;;
+    precheck_failed) echo "See the message" ;;
+    no_response) echo "Check on the node whether the command still runs" ;;
+    no_answer) echo "Check the network and the node" ;;
+    master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
+    verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
+    stale_copy_folder) echo "An earlier node with this name left replication data: remove the folder and its applied position (see the manual), or use another node name" ;;
+    config_edit_failed) echo "Check the setting files and the room on the node" ;;
+    undo_write_failed) echo "Make room for the job folder on this server" ;;
     *) echo "See the message" ;;
   esac
 }
@@ -732,6 +762,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
                    # the folders the restore writes to and the replication log folder
   local h=$1 db need=0 p r bad=0 path anc st
   if [ "$h" = "$L" ]; then
+    stale_copies "$L" || return 1
     on_node "$L" 30 0 writable "$BK_PATH"
     if [[ $OUT != OK* ]]; then
       read -r _ path anc <<< "$OUT"
@@ -1248,6 +1279,58 @@ master_guard() {   # master_guard <index>: before S9 record, before the first S1
   fi
 }
 
+# ------------------------------------------------ stop report (failure or cancel without an undo)
+
+# changes: what the job changed so far, read from the undo log, one line per change in order:
+# "node<TAB>stage<TAB>step<TAB>kind<TAB>path<TAB>detail" (kind: file, folder, process)
+write_changes() {   # write_changes <failed step no>
+  local out="$JOB_DIR/changes" tmp="$JOB_DIR/changes.tmp" line n step h kind args a kk pp dd
+  : > "$tmp" || return 1
+  [ -s "$UNDO" ] || { mv -f "$tmp" "$out"; return 0; }
+  while IFS= read -r line; do
+    IFS=$'\t' read -r _ n step h kind args <<< "$line"
+    IFS=$'\t' read -ra a <<< "$args"
+    case $kind in
+      undo_file) kk=file pp=${a[0]} dd="changed or created (the content before, if any: ${a[0]}.bak.${a[1]})" ;;
+      remove) kk=folder pp=${a[0]} dd="created by this job (backup, received files or a log copy)" ;;
+      rmdir_empty) kk=folder pp=${a[0]} dd="created by this job if it was missing" ;;
+      move_back) kk=folder pp=${a[0]} dd="the content before was moved to ${a[1]}" ;;
+      clear) kk=folder pp=${a[1]} dd="database files restored here" ;;
+      server_start) kk=process pp="${a[*]}" dd="database server stopped (it ran before)" ;;
+      server_stop) kk=process pp="${a[*]}" dd="database server started" ;;
+      ha_stop) kk=process pp=heartbeat dd="HA started on this node" ;;
+      master_start) kk=process pp=cub_master dd="stopped (it ran before)" ;;
+      reload) kk=process pp=heartbeat dd="settings reloaded into the running heartbeat" ;;
+      repl) kk=process pp="replication from ${a[1]}" dd="started" ;;
+      *) kk=other pp="${a[*]}" dd=$kind ;;
+    esac
+    [ "$step" = "$1" ] && dd+=" (may not have happened: the job stopped in this step)"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$h" "${S_STAGE[$((step - 1))]:-}" "${S_ID[$((step - 1))]:-}" "$kk" "$pp" "$(one_line "$dd")" >> "$tmp"
+  done < <(grep '^U' "$UNDO")
+  mv -f "$tmp" "$out"
+}
+
+# report_stop <index of the step where the job stopped>: what failed, where, and what to do; nothing is undone
+report_stop() {
+  local i=$1 last
+  JOB[fail_no]=$((i + 1)); JOB[fail_stage]=${S_STAGE[$i]:-}; JOB[fail_step]=${S_ID[$i]:-}; JOB[fail_node]=${S_NODE[$i]:-}
+  JOB[fail_command]=""
+  [ -n "$LAST_ACTION" ] && [ "${S_STATE[$i]}" = failed ] && JOB[fail_command]="${LAST_ACTION#* } ${LAST_ARGS}"
+  last=$(printf '%s\n' "$OUT" | grep -v '^[[:space:]]*$' | tail -1 | cut -c1-300)
+  JOB[fail_stderr]=""
+  [ "${S_STATE[$i]}" = failed ] && JOB[fail_stderr]=$last
+  JOB[error_action]=$(action_for "$FAIL_CODE")
+  JOB[undone]=no
+  : > "$JOB_DIR/maybe_running"
+  if [ "${STOP_BLOCKED:-0}" = 1 ] || { [ "$TIMED_OUT" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
+    printf '%s\t%s\t%s\n' "${LAST_ACTION%% *}" "${LAST_ACTION#* }" \
+      "$(one_line "no result came back; check on the node whether it still runs: ${LAST_ACTION#* } ${LAST_ARGS}")" > "$JOB_DIR/maybe_running"
+  fi
+  write_changes "$((i + 1))"
+  job_write
+  log "stopped at step $((i + 1)) ${S_ID[$i]:-} [${S_NODE[$i]:-}]: $FAIL_CODE: $FAIL_MSG (nothing undone; changes so far in $JOB_DIR/changes)"
+}
+
 # ------------------------------------------------ rollback
 
 undo_one() {   # undo_one <host> <kind> [args...] ; 0 when it is back
@@ -1644,6 +1727,13 @@ if [ "$failed_at" -lt 0 ]; then
 fi
 
 JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; job_write
+if [ "$AUTO_ROLLBACK" = 0 ]; then
+  # stop where it failed: report the step, the cause and everything changed so far; undo only on request
+  report_stop "$failed_at"
+  [ "$FAIL_CODE" = cancelled ] && finish cancelled
+  finish fail
+fi
+JOB[undone]=yes
 if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
   # and calls rollback (the lock stays until then)

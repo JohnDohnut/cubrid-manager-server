@@ -478,9 +478,16 @@ node_version() {
   echo "CUBRID=$CUBRID"
   echo "SELF_SHA256=$(sha256sum "$HERE_FILE" | cut -d' ' -f1)"
   echo "ME=$(id -un)"
-  local p=$HERE_FILE
+  echo "ME_UID=$(id -u)"
+  # the owner's primary group and whether anyone else is in it (group write is allowed only for a group of one)
+  local o on g p
+  o=$(stat -c %u "$HERE_FILE"); on=$(getent passwd "$o" | cut -d: -f1); g=$(getent passwd "$o" | cut -d: -f4)
+  echo "OWNER_GID=$g"
+  echo "GROUP_OTHERS=$( { getent group "$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "$on"; getent passwd | awk -F: -v g="$g" -v o="$o" '$4 == g && $3 != o { print $1 }'; } | sed '/^$/d' | sort -u | tr '\n' ' ')"
+  # the file and every folder up to / (real paths: HERE_FILE is resolved)
+  p=$HERE_FILE
   while :; do
-    echo "OWNER $(stat -c '%U %a' "$p" 2>/dev/null) $p"
+    echo "PERM $(stat -c '%u %g %a' "$p" 2>/dev/null) $p"
     [ "$p" = / ] && break
     p=$(dirname "$p")
   done
