@@ -17,7 +17,8 @@
 # ha_add_nodes.sh - promote a single database server to an HA master and/or add slaves and replicas to an HA group.
 #
 #   ha_add_nodes.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
-#     --master-host <name>            this server's HA node name (default: uname -n)
+#     --master-host <name>            the HA master's node name (default: this server; on a slave or a replica, the
+#                                     master of its heartbeat list); when given it has to be that node
 #     --db <db>                       (single server only) a database to put into HA; repeat for more
 #     --confirm-master-restart        (single server) the running databases restart
 #     --confirm-other-db-restart      (single server) databases staying single but running restart too
@@ -446,8 +447,8 @@ declare -A DB_VOL=() DB_LOG=() DB_LOB=() DB_HOSTS=() PK_STATUS=() PK_TABLES=() P
 WARN=()
 
 st_precheck() {
-  MASTER_HOST=${MASTER_HOST:-$L}
-  [ "$MASTER_HOST" = "$L" ] || { fail precheck_failed "--master-host $MASTER_HOST is not this server's host name ($L)"; return 1; }
+  local want_master=$MASTER_HOST
+  MASTER_HOST=$L
   NODE_LOCAL[$L]=1
   on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
   NODE_INFO[$L]=$OUT
@@ -470,13 +471,35 @@ st_precheck() {
         fi
       done
       ;;
-    replica) LOCAL_STATE=replica ;;
+    replica)
+      [ ${#DBS_ARG[@]} -eq 0 ] || { fail usage "--db is for a single server; here the databases are ha_db_list"; return 1; }
+      NODE_LIST=$(kv "$OUT" HA_NODE_LIST); REPLICA_LIST=$(kv "$OUT" HA_REPLICA_LIST); SYNC_MODE=$(kv "$OUT" HA_SYNC)
+      read -ra D <<< "$(kv "$OUT" HA_DB_LIST | tr ',:' '  ')"
+      [ ${#D[@]} -ge 1 ] || { fail precheck_failed "ha_db_list is empty"; return 1; }
+      LOCAL_STATE=replica ;;
     *) LOCAL_STATE=single ;;
   esac
-  case $LOCAL_STATE in
-    slave) CASE_NO=5; fail unsupported_case "adding nodes from a slave is not supported yet (run it on the master)"; return 1 ;;
-    replica) CASE_NO=6; fail unsupported_case "adding nodes from a replica is not supported yet (run it on the master)"; return 1 ;;
-  esac
+  # cases 5 and 6: this slave or replica is the backup source; the master is remote (the master of the heartbeat
+  # list here). restoreslave -s keeps the source's applied position of the master's log; the first log copy comes
+  # from the master (as ha_make_slavedb.sh of the engine does)
+  if [ "$LOCAL_STATE" = slave ] || [ "$LOCAL_STATE" = replica ]; then
+    if [ "$LOCAL_STATE" = slave ]; then CASE_NO=5; else CASE_NO=6; fi
+    SRC_STATE=$LOCAL_STATE
+    on_node "$L" 120 0 mode "${D[@]}"
+    for db in "${D[@]}"; do
+      [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$db is not running as standby here (the backup source): $(printf '%s\n' "$OUT" | grep "^$db ")"; return 1; }
+    done
+    on_node "$L" 60 0 hb_status
+    MASTER_HOST=$(printf '%s\n' "$OUT" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority [0-9]*, state master).*/\1/p' | head -1)
+    [ -n "$MASTER_HOST" ] || { fail precheck_failed "no master in the heartbeat list here: $(printf '%s\n' "$OUT" | grep -E '^[[:space:]]*Node ' | tr -s ' ' | tr '\n' ';')"; return 1; }
+    [[ " $(list_hosts "$NODE_LIST") " == *" $MASTER_HOST "* ]] || { fail precheck_failed "the master $MASTER_HOST is not in ha_node_list ($NODE_LIST)"; return 1; }
+    if [ "$LOCAL_STATE" = replica ]; then
+      WARN+=("the backup source $L is a replica: the engine removes its archive logs freely (force_remove_log_archives=yes), so a long backup there can fail; for a large database run the job on the master or a slave")
+    fi
+  fi
+  if [ -n "$want_master" ] && [ "$want_master" != "$MASTER_HOST" ]; then
+    fail precheck_failed "--master-host $want_master is not the master ($MASTER_HOST)"; return 1
+  fi
   for i in "${!NEW_HOST[@]}"; do
     [ "${NEW_ROLE[$i]}" = slave ] && NEW_SLAVES+=("${NEW_HOST[$i]}") || NEW_REPLICAS+=("${NEW_HOST[$i]}")
   done
@@ -496,11 +519,13 @@ st_precheck() {
     done < "$dbtxt"
     if [ ${#NEW_SLAVES[@]} -ge 1 ]; then CASE_NO=1; else CASE_NO=2; fi
   else
-    if [ ${#NEW_SLAVES[@]} -ge 1 ]; then CASE_NO=3; else CASE_NO=4; fi
+    if [ "$LOCAL_STATE" = master ]; then
+      if [ ${#NEW_SLAVES[@]} -ge 1 ]; then CASE_NO=3; else CASE_NO=4; fi
+    fi
     # the existing nodes must be exactly the other members of both lists
     local want=() h
     for h in $(list_hosts "$NODE_LIST"); do [ "$h" = "$L" ] || want+=("$h"); done
-    [ -z "$REPLICA_LIST" ] || for h in $(list_hosts "$REPLICA_LIST"); do want+=("$h"); done
+    [ -z "$REPLICA_LIST" ] || for h in $(list_hosts "$REPLICA_LIST"); do [ "$h" = "$L" ] || want+=("$h"); done
     for h in "${want[@]}"; do
       [[ " ${EX_HOST[*]} " == *" $h "* ]] || { fail precheck_failed "$h is in this server's HA lists; give it with --existing so it learns the new nodes"; return 1; }
     done
@@ -516,7 +541,8 @@ st_precheck() {
       for j in "${!EX_HOST[@]}"; do
         [ "${EX_HOST[$j]}" = "$h" ] || continue
         oh+=("$h"); op+=("${EX_PORT[$j]}"); ou+=("${EX_USER[$j]}")
-        if [[ " $(list_hosts "$NODE_LIST") " == *" $h "* ]]; then orl+=(slave); else orl+=(replica); fi
+        if [ "$h" = "$MASTER_HOST" ]; then orl+=(master)
+        elif [[ " $(list_hosts "$NODE_LIST") " == *" $h "* ]]; then orl+=(slave); else orl+=(replica); fi
       done
     done
     EX_HOST=("${oh[@]}"); EX_PORT=("${op[@]}"); EX_USER=("${ou[@]}"); EX_ROLE=("${orl[@]}")
@@ -717,7 +743,11 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     [ "$(kv "$info" HA_REPLICA_LIST)" = "$REPLICA_LIST" ] || { fail precheck_failed "$h: ha_replica_list is $(kv "$info" HA_REPLICA_LIST), this server has $REPLICA_LIST"; return 1; }
     on_node "$h" 120 0 mode "${D[@]}"
     for db in "${D[@]}"; do
-      [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$h: $db is not standby ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
+      if [ "$h" = "$MASTER_HOST" ]; then
+        [[ $OUT == *"$db active"* ]] || { fail master_not_active "$h: $db is not the active master ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
+      else
+        [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$h: $db is not standby ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
+      fi
     done
     N_COPYBASE[$h]=$(kv "$info" HA_COPY_LOG_BASE); N_COPYBASE[$h]=${N_COPYBASE[$h]:-${N_CUBDB[$h]}}
     stale_copies "$h" || return 1
@@ -741,6 +771,19 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     N_OTHERS_REG[$h]=$reg
     N_HOME[$h]=${REPL_HOME:-${N_CUBDB[$h]}}
     N_COPYBASE[$h]=${N_HOME[$h]}
+    # restoreslave -s slave|replica keeps the source's applied position of the master's log only when its
+    # copied_log_path is the new node's <real path of the log copy folder>/<db>_<master>; any other path deletes it
+    # and the new node would have no position to apply from
+    if [ "$SRC_STATE" != master ]; then
+      local mine theirs
+      mine=$(readlink -m "${N_COPYBASE[$L]}")
+      on_node "$h" 30 0 realpath "${N_HOME[$h]}" || { fail precheck_failed "$h: cannot read the real path of ${N_HOME[$h]}"; return 1; }
+      theirs=$(printf '%s\n' "$OUT" | sed -n "s|^REAL ${N_HOME[$h]} ||p" | head -1)
+      if [ "$theirs" != "$mine" ]; then
+        fail copy_log_path_mismatch "$h: its replication log folder would be ${theirs:-${N_HOME[$h]}} (real path), this server $L (the backup source) has $mine; they must be the same, or the applied position in the backup is lost on the restore"
+        return 1
+      fi
+    fi
     # paths on this node: under its own $CUBRID_DATABASES when the master's are under the master's
     for db in "${D[@]}"; do
       NV[$h/$db]=$(node_path "$h" "${DB_VOL[$db]}")
@@ -805,6 +848,8 @@ action_for() {
     no_answer) echo "Check the network and the node" ;;
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
+    copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
+    master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     stale_copy_folder) echo "An earlier node with this name left replication data: remove the folder and its applied position in the database (see the manual), or use another node name. Removing the folder alone can leave the old applied position in the database" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
@@ -1224,6 +1269,17 @@ st_cleanup() {
 
 # ------------------------------------------------ step list
 
+# the existing nodes in the order they learn the new nodes (S17, S18): the master first, then the slaves, then the
+# replicas; a slave that runs the job comes right after the master (case 5), a replica after the slaves (case 6)
+existing_order() {
+  local i out=("$MASTER_HOST")
+  [ "$L" != "$MASTER_HOST" ] && [ "$LOCAL_STATE" = slave ] && out+=("$L")
+  for i in "${!EX_HOST[@]}"; do [ "${EX_ROLE[$i]}" = slave ] && out+=("${EX_HOST[$i]}"); done
+  [ "$L" != "$MASTER_HOST" ] && [ "$LOCAL_STATE" = replica ] && out+=("$L")
+  for i in "${!EX_HOST[@]}"; do [ "${EX_ROLE[$i]}" = replica ] && out+=("${EX_HOST[$i]}"); done
+  printf '%s ' "${out[@]}"
+}
+
 # One cycle for every case; the promotion (S4-S8) is there only for a single server. Stage numbers (S1..S21)
 # never go backwards: a stage done per database and per node is done for all of them before the next stage.
 build_steps() {
@@ -1254,11 +1310,9 @@ build_steps() {
       for h in "${NEW_SLAVES[@]}"; do step_add S16 peer_repl_start "Start replication between the new slaves" "$h" ""; done
     fi
   fi
-  step_add S17 existing_config "Add the new nodes to the HA settings" "$L" ""
-  for h in "${EX_HOST[@]}"; do step_add S17 existing_config "Add the new nodes to the HA settings" "$h" ""; done
+  for h in $(existing_order); do step_add S17 existing_config "Add the new nodes to the HA settings" "$h" ""; done
   if [ ${#NEW_SLAVES[@]} -ge 1 ]; then
-    step_add S18 existing_repl_start "Start replication of the new slaves" "$L" ""
-    for h in "${EX_HOST[@]}"; do step_add S18 existing_repl_start "Start replication of the new slaves" "$h" ""; done
+    for h in $(existing_order); do step_add S18 existing_repl_start "Start replication of the new slaves" "$h" ""; done
   fi
   if [ "$START_HA" = 1 ]; then
     for h in "${NEW_HOST[@]}"; do step_add S19 verify "Check the new node" "$h" ""; done
@@ -1556,10 +1610,13 @@ write_plan() {
   local i h db first=1 tmp="$JOB_DIR/plan.tmp" final_n final_r k=${#D[@]}
   final_n=$(final_node_list); final_r=$(final_replica_list)
   {
+    local lrole=$LOCAL_STATE
+    [ "$lrole" = single ] && lrole=master
     printf '{"local":{"host":%s,"state":%s},"case":%s,"master_host":%s,"db_names":%s,' \
       "$(json_str "$L")" "$(json_str "$LOCAL_STATE")" "$CASE_NO" "$(json_str "$MASTER_HOST")" "$(json_arr "${D[@]}")"
+    printf '"backup_source":{"host":%s,"state":%s},' "$(json_str "$L")" "$(json_str "$SRC_STATE")"
     printf '"nodes":['
-    printf '{"host":%s,"role":"master","new":false,"version":%s,"local":true}' "$(json_str "$L")" "$(json_str "$VERSION")"
+    printf '{"host":%s,"role":%s,"new":false,"version":%s,"local":true}' "$(json_str "$L")" "$(json_str "$lrole")" "$(json_str "$VERSION")"
     for i in "${!EX_HOST[@]}"; do
       printf ',{"host":%s,"role":%s,"new":false,"version":%s,"local":false}' "$(json_str "${EX_HOST[$i]}")" \
         "$(json_str "${EX_ROLE[$i]}")" "$(json_str "$(kv "${NODE_INFO[${EX_HOST[$i]}]:-}" VERSION)")"

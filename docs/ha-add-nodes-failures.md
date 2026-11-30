@@ -198,6 +198,8 @@
 | `cubrid_not_found` | 그 계정에 CUBRID 환경이 없음 | S2 | `fail` | CUBRID 설치 계정으로 다시 입력 |
 | `node_script_missing` / `node_script_version_mismatch` / `node_script_tampered` / `node_script_unsafe` | 노드 스크립트가 없음 / 버전이 다름 / 해시가 다름 / 권한이 느슨함 | S2 | `fail` | 같은 패키지로 맞춤·파일 복구·권한 복구 |
 | `version_mismatch` | CUBRID 전체 버전이 다름(노드 이름과 양쪽 버전) | S2 | `fail` | 같은 버전으로 맞춤 |
+| `master_not_active` | M의 DB 중 active가 아닌 것이 있음(케이스 5·6은 원격 M) | S1·S2 | `fail` | HA 상태 확인 |
+| `copy_log_path_mismatch` | 케이스 5·6: 새 노드의 복제 로그 폴더(실제 경로)가 L과 다름. 복원 때 백업에 든 반영 위치가 지워짐 | S2 | `fail` | 새 노드의 복제 로그 폴더를 L과 같게(`repl_log_home`) 주거나 M에서 실행 |
 | `controlpath_too_long` | 제어 소켓 경로가 너무 김 | C3 | `fail` | `$CUBRID` 경로 확인 |
 | `connection_lost` | 작업 중 그 노드의 연결이 끝남(255 + 결과 표시 없음 + `-O check` 실패) | S4~S21 | 오래 걸리는 명령 중이면 `rollback_blocked`, 아니면 되돌림(그 노드는 `unrestored`) → `rollback_failed` | 노드가 살아나면 비밀번호를 다시 넣고 `rollback` |
 | `no_answer` | 작업 중 바로 끝나는 명령이 답하지 않음 | S4~S21 | 2.1대로 | 같음 |
