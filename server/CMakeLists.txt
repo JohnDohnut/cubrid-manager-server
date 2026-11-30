@@ -213,9 +213,7 @@ set(CMS_HA_SCRIPT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/scripts CACHE PATH "Folder of 
 set(CMS_HA_SCRIPTS ha_add_nodes.sh ha_node.sh ha_askpass.sh ha_watch.sh)
 set(CMS_HA_SCRIPT_FILES "")
 foreach(script ${CMS_HA_SCRIPTS})
-  if(EXISTS ${CMS_HA_SCRIPT_DIR}/${script})
-    list(APPEND CMS_HA_SCRIPT_FILES ${CMS_HA_SCRIPT_DIR}/${script})
-  endif()
+  list(APPEND CMS_HA_SCRIPT_FILES ${CMS_HA_SCRIPT_DIR}/${script})
 endforeach()
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
