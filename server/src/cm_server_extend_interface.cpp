@@ -39,6 +39,7 @@
 #include "cm_task_file.h"
 #include "cm_text_encryption.h"
 #include "cm_server_extend_interface.h"
+#include "cm_ha_applyinfo.h"
 #include "cm_mailer.h"
 #include "cm_mon_stat.h"
 #include "cm_user.h"
@@ -47,6 +48,9 @@
 
 #include <fstream>
 #include <sstream>
+#include <set>
+#include <utility>
+#include <vector>
 
 using namespace std;
 
@@ -82,6 +86,8 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"writeprivatedata", 0, ext_write_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"setautoexecquery", 0, ext_set_autoexec_query, AU_DBC | AU_DBO | AU_JOB},
   {"gethaapplyinfo", 0, ext_get_ha_apply_info, AU_ANY},
+  {"ha_applyinfo_all", 0, ext_ha_applyinfo_all, AU_ANY},
+  {"ha_applyinfo", 0, ext_ha_applyinfo, AU_ANY},
   {"adddbmtuser_new", 0, ext_add_dbmt_user_new, AU_ADMIN},
   {"updatedbmtuser_new", 0, ext_update_dbmt_user_new, AU_ADMIN},
   {"getdbmtuserinfo_new", 0, ext_get_dbmt_user_info_new, AU_DBC | AU_DBO},
@@ -1293,7 +1299,9 @@ int ext_get_db_err_log (Json::Value &request, Json::Value &response)
   string start_d, end_d;
   string dbname;
   char log_dir[PATH_MAX],  find_file[PATH_MAX], format_time[PATH_MAX];
-  char buf[1024], logbuf[1024];
+  char buf[COMPOSED_PATH_MAX], logbuf[1024];	/* buf: <log dir>/<file name>, as getloginfo */
+  char err_log_path[PATH_MAX];
+  bool has_err_log_path;
 #if defined(WINDOWS)
   WIN32_FIND_DATA data;
   HANDLE handle;
@@ -1328,6 +1336,65 @@ int ext_get_db_err_log (Json::Value &request, Json::Value &response)
       return build_server_header (response, ERR_DBDIRNAME_NULL, "Can not find the directory!");
     }
 
+  /* error_log of cubrid.conf, e.g. server/<dbname>.err: a log of the database whatever its name */
+  has_err_log_path = (ts_get_db_err_log_path (dbname.c_str (), err_log_path, sizeof (err_log_path))
+		      == DB_ERR_LOG_PATH_RESOLVED);
+  /* looked up once here, not for each file of the directory */
+  const ut_file_entry err_log_file (has_err_log_path ? err_log_path : "");
+  const std::string server_log_dir = std::string (sco.szCubrid) + "/" + CUBRID_ERROR_LOG_DIR;
+
+  /*
+   * Read the log file path (st from stat ()) into response, unless its time
+   * is out of start_d - end_d. false once the logs overflow.
+   */
+  auto read_log = [&] (const char *path, const struct stat &st) -> bool
+  {
+    time_to_str (st.st_mtime, "%4d/%02d/%02d %02d:%02d:%02d", format_time, TIME_STR_FMT_DATE_TIME);
+    if ((!start_d.empty () && strcmp (start_d.c_str (), format_time) > 0)
+	|| (!end_d.empty () && strcmp (end_d.c_str (), format_time) < 0))
+      {
+	return true;
+      }
+    if ((fd = fopen (path, "r")) == NULL)
+      {
+	return true;
+      }
+    logitem.clear ();
+    logitem["file"] = path;
+    while (fgets (logbuf, sizeof (logbuf), fd) != NULL)
+      {
+	ut_trim (logbuf);
+	logitem["logs"].append (logbuf);
+	logsize++;
+	if (logsize > 2000)
+	  {
+	    break;
+	  }
+      }
+    fclose (fd);
+    response["result"].append (logitem);
+    if (logsize > 2000)
+      {
+	response["overflow"] = 1;
+	return false;
+      }
+    return true;
+  };
+  bool overflow = false;
+#if !defined(WINDOWS)
+  /*
+   * A file is read once. The server keeps <db>_latest.err, a symbolic link
+   * to the log it writes, in the directory of that log
+   * (er_file_create_link_to_current_log_file ()), so the log would come
+   * twice: as itself and through the link. The links are read after the
+   * files, and only one that leads to a file not read yet, e.g. the
+   * error_log a running server opened before cubrid.conf was changed.
+   */
+  std::set<std::pair<dev_t, ino_t>> read_files;
+  std::vector<std::string> links;
+  struct stat lstatbuf;
+#endif
+
   snprintf (find_file, PATH_MAX - 1, "%s/%s", sco.szCubrid, CUBRID_ERROR_LOG_DIR);
 #if defined(WINDOWS)
   snprintf (&find_file[strlen (find_file)], PATH_MAX - strlen (find_file) - 1, "/*");
@@ -1349,52 +1416,48 @@ int ext_get_db_err_log (Json::Value &request, Json::Value &response)
 #else
       fname = dp->d_name;
 #endif
-      if (!ut_is_db_server_err_log (fname, dbname.c_str ()))
+      if (!ut_is_db_server_err_log (fname, dbname.c_str ())
+	  && ! (has_err_log_path && err_log_file.is (server_log_dir, fname)))
 	{
 	  continue;
 	}
-      snprintf (buf, sizeof (buf) - 1, "%s/%s/%s", sco.szCubrid,    CUBRID_ERROR_LOG_DIR, fname);
-      if (stat (buf, &statbuf) == 0 && ut_is_regular_file_mode (statbuf.st_mode))
+      if (snprintf (buf, sizeof (buf), "%s/%s", server_log_dir.c_str (), fname) >= (int) sizeof (buf))
 	{
-	  time_to_str (statbuf.st_mtime, "%4d/%02d/%02d %02d:%02d:%02d", format_time, TIME_STR_FMT_DATE_TIME);
-	  if (!start_d.empty() && strcmp (start_d.c_str(), format_time) > 0)
-	    {
-	      continue;
-	    }
-	  if (!end_d.empty() && strcmp (end_d.c_str(), format_time) < 0)
-	    {
-	      continue;
-	    }
-	  logitem.clear();
-	  logitem["file"] = buf;
-	  fd = fopen (buf, "r");
-	  if (fd == NULL)
-	    {
-	      continue;
-	    }
-	  while (fgets (logbuf, sizeof (logbuf), fd) != NULL)
-	    {
-	      ut_trim (logbuf);
-	      logitem["logs"].append (logbuf);
-	      logsize++;
-	      if (logsize > 2000)
-		{
-		  break;
-		}
-	    }
-	  fclose (fd);
-	  response["result"].append (logitem);
-	  if (logsize > 2000)
-	    {
-	      response["overflow"] = 1;
-	      break;
-	    }
+	  /* a cut path names another file, or none */
+	  continue;
+	}
+      if (stat (buf, &statbuf) != 0 || !ut_is_regular_file_mode (statbuf.st_mode))
+	{
+	  continue;
+	}
+#if !defined(WINDOWS)
+      if (lstat (buf, &lstatbuf) == 0 && S_ISLNK (lstatbuf.st_mode))
+	{
+	  links.push_back (buf);
+	  continue;
+	}
+      read_files.insert (std::make_pair (statbuf.st_dev, statbuf.st_ino));
+#endif
+      if (!read_log (buf, statbuf))
+	{
+	  overflow = true;
+	  break;
 	}
     }
 #if defined(WINDOWS)
   FindClose (handle);
+  (void) overflow;		/* no <db>_latest.err link on Windows */
 #else
   closedir (dirp);
+
+  for (std::vector<std::string>::size_type i = 0; i < links.size () && !overflow; i++)
+    {
+      if (stat (links[i].c_str (), &statbuf) == 0 && ut_is_regular_file_mode (statbuf.st_mode)
+	  && read_files.insert (std::make_pair (statbuf.st_dev, statbuf.st_ino)).second)
+	{
+	  overflow = !read_log (links[i].c_str (), statbuf);
+	}
+    }
 #endif
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
@@ -1859,159 +1922,10 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
 }
 
-static int _read_apply_info_cmd_output (const string &stdout_file, const string &stderr_file, string (& str_result)[8])
-{
-  ifstream in_file;
-  string line_buf;
-  unsigned found;
-
-  in_file.open (stderr_file.c_str(), ios::in);
-
-  if (getline (in_file, line_buf))
-    {
-      in_file.close();
-      return ERR_GENERAL_ERROR;
-    }
-
-  in_file.close();
-
-  in_file.open (stdout_file.c_str(), ios::in);
-
-  int i = 0;
-  int j = 4;
-  while (getline (in_file, line_buf))
-    {
-      if (line_buf.find ("Delay in Applying Copied Log") != string::npos)
-	{
-	  i = 2;
-	  continue;
-	}
-
-      if (line_buf.find ("Delayed log page count") != string::npos)
-	{
-	  found = (unsigned int) line_buf.find (":");
-
-	  str_result[i++] = line_buf.substr (found+2);
-	  continue;
-	}
-
-      if (line_buf.find ("Estimated Delay") != string::npos)
-	{
-
-	  unsigned int tmp_pos = (unsigned int) line_buf.find ("second(s)");
-	  found = (unsigned int) line_buf.find (":");
-
-	  str_result[i++] = line_buf.substr (found+2, tmp_pos-found-3);
-	  if (str_result[i-1] == "-")
-	    {
-	      str_result[i-1] = "";
-	    }
-	  continue;
-	}
-
-      if (line_buf.find ("*** Active") != string::npos)
-	{
-	  j = 6;
-	  continue;
-	}
-
-      if (line_buf.find ("EOF LSA") != string::npos)
-	{
-	  found = (unsigned int) line_buf.find (":");
-	  str_result[j] = line_buf.substr (found+2);
-	  found = (unsigned int) str_result [j].find (" ");
-	  str_result [j++].erase (found);
-
-	  found = (unsigned int) line_buf.find ("|");
-	  str_result[j++] = line_buf.substr (found+2);
-	}
-    }
-
-  return ERR_NO_ERROR;
-}
-
+/* the old request and response; the runner and the parser are those of ha_applyinfo (cm_ha_applyinfo.cpp) */
 int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
 {
-
-  string opt_applyinfo = "applyinfo";
-  string opt_L = "-L";
-  string opt_r = "-r";
-  string opt_a = "-a";
-  string copy_log_path;
-  string remote_host_name;
-  string dbname;
-  string str_result[8];
-
-  char cmd_name[CUBRID_CMD_NAME_LEN];
-  const char *argv[9];
-  char stdout_log_file[PATH_MAX];
-  char stderr_log_file[PATH_MAX];
-  char _dbmt_error[DBMT_ERROR_MSG_SIZE];
-
-  int retval;
-
-  Json::Value copied_active_eof_lsa, active_eof_lsa;
-
-  JSON_FIND_V (request, "copylogpath",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(copylogpath) missing in the request"));
-  JSON_FIND_V (request, "remotehostname",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(remotehostname) missing in the request"));
-  JSON_FIND_V (request, "dbname",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(remotehostname) missing in the request"));
-
-  gen_tempfile_path (stdout_log_file, sco.dbmt_tmp_dir, "cmhastop_out", TS_HA_STOP, PATH_MAX);
-  gen_tempfile_path (stderr_log_file, sco.dbmt_tmp_dir, "cmhastop_err", TS_HA_STOP, PATH_MAX);
-
-  copy_log_path = request["copylogpath"].asString();
-  if (!is_authorized_filename (copy_log_path.c_str (), FOR_READ, _dbmt_error))
-    {
-      return build_server_header (response, ERR_FILE_OPEN_FAIL, _dbmt_error);
-    }
-
-  remote_host_name = request["remotehostname"].asString();
-  dbname = request["dbname"].asString();
-
-  cubrid_cmd_name (cmd_name);
-
-  argv[0] = cmd_name;
-  argv[1] = opt_applyinfo.c_str();
-  argv[2] = opt_L.c_str();
-  argv[3] = copy_log_path.c_str();
-  argv[4] = opt_r.c_str();
-  argv[5] = remote_host_name.c_str();
-  argv[6] = opt_a.c_str();
-  argv[7] = dbname.c_str();
-  argv[8] = NULL;
-
-  run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, NULL);
-
-  if ((retval=_read_apply_info_cmd_output (stdout_log_file, stderr_log_file, str_result)) != ERR_NO_ERROR)
-    {
-      unlink (stdout_log_file);
-      unlink (stderr_log_file);
-      return build_server_header (response, retval, "Invalid options or command format!");
-    }
-
-  response["copyinglog_count"] = str_result[0];
-  response["copyinglog_estimated_time"] = str_result[1];
-  response["applyinglog_count"] = str_result[2];
-  response["applyinglog_estimated_time"] = str_result[3];
-
-  copied_active_eof_lsa.clear ();
-  active_eof_lsa.clear ();
-
-  copied_active_eof_lsa ["pageid"] = str_result[4];
-  copied_active_eof_lsa ["offset"] = str_result[5];
-  active_eof_lsa ["pageid"] = str_result[6];
-  active_eof_lsa ["offset"] = str_result[7];
-
-  response["copied_active_eof_lsa"] = copied_active_eof_lsa;
-  response["active_eof_lsa"] = active_eof_lsa;
-
-  unlink (stdout_log_file);
-  unlink (stderr_log_file);
-
-  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
+  return ha_applyinfo_legacy (request, response);
 }
 
 int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
