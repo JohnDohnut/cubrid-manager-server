@@ -155,9 +155,13 @@ namespace
       {
 	return v.asString ();
       }
-    if (v.isIntegral ())
+    if (v.isInt ())
       {
 	return std::to_string (v.asInt ());
+      }
+    if (v.isUInt ())
+      {
+	return std::to_string (v.asUInt ());	/* asInt () throws above INT_MAX */
       }
     return def;
   }
@@ -170,6 +174,11 @@ namespace
       }
     int p = atoi (s.c_str ());
     return p >= 1 && p <= 65535;
+  }
+
+  string plain_port (const string &s)
+  {
+    return std::to_string (atoi (s.c_str ()));
   }
 
   bool read_file (const string &path, string *data)
@@ -329,21 +338,24 @@ namespace
   /*
    * The users of a group besides `owner`: the members the group database lists, and the accounts whose primary
    * group it is. "" when the group is the owner's alone: what such a group may write, only the owner can write.
+   * *known is false when the accounts cannot be listed (then the answer says why): nothing is assumed, the
+   * caller refuses. The accounts come from getent, so a directory service counts as far as it lists them.
    */
-  string other_users_of_group (gid_t gid, uid_t owner)
+  string other_users_of_group (gid_t gid, uid_t owner, bool *known)
   {
     string owner_name, others;
     struct passwd pw, *pwp = NULL;
     vector<char> buf (65536);
+    *known = true;
     if (getpwuid_r (owner, &pw, buf.data (), buf.size (), &pwp) == 0 && pwp != NULL)
       {
 	owner_name = pw.pw_name;
       }
     struct group gr, *grp = NULL;
-    int rc = getgrgid_r (gid, &gr, buf.data (), buf.size (), &grp);
-    if (rc != 0)
+    if (getgrgid_r (gid, &gr, buf.data (), buf.size (), &grp) != 0)
       {
-	return "(the group cannot be read)";
+	*known = false;
+	return "the group database cannot be read";
       }
     for (char **m = grp != NULL ? gr.gr_mem : NULL; m != NULL && *m != NULL; m++)
       {
@@ -355,8 +367,8 @@ namespace
     string all, getent = find_program ("getent");
     if (getent.empty () || run_cmd ({ getent, "passwd" }, NULL, NULL, &all, NULL, 10) != 0)
       {
-	all.clear ();
-	read_file ("/etc/passwd", &all);
+	*known = false;
+	return "the accounts cannot be listed: getent passwd failed";
       }
     for (const string &line : split (all, '\n'))
       {
@@ -370,13 +382,24 @@ namespace
     return trim (others);
   }
 
+  /* what one check of the scripts has already found out about a group (the account list is read once) */
+  struct group_facts
+  {
+    bool asked, known;
+    gid_t gid;
+    string others;
+    group_facts () : asked (false), known (false), gid (0)
+    {
+    }
+  };
+
   /*
    * A file the manager runs, and every folder above it up to /, has to be safe from other accounts: whoever can
    * write one of them can change what runs. It has to belong to this account or to root; nobody else may write
    * it; its group may write it only when that group is the primary group of the scripts' owner and has no other
    * user (then the group's write is the owner's own). "" when safe, else why, with what to do about it.
    */
-  string unsafe_reason (const string &path, const struct stat &st, uid_t script_owner)
+  string unsafe_reason (const string &path, const struct stat &st, uid_t script_owner, group_facts *g)
   {
     char mode[16];
     snprintf (mode, sizeof (mode), "%o", (unsigned) (st.st_mode & 07777));
@@ -398,17 +421,28 @@ namespace
 	    return path + " is writable by its group (mode " + mode + ", gid " + std::to_string ((unsigned long) st.st_gid)
 		   + "), which is not the primary group of the scripts' owner; run: chmod g-w " + path;
 	  }
-	string others = other_users_of_group (st.st_gid, script_owner);
-	if (!others.empty ())
+	if (!g->asked || g->gid != st.st_gid)
 	  {
-	    return path + " is writable by its group (mode " + mode + "), and the group has other users (" + others
+	    g->others = other_users_of_group (st.st_gid, script_owner, &g->known);
+	    g->gid = st.st_gid;
+	    g->asked = true;
+	  }
+	if (!g->known)
+	  {
+	    return path + " is writable by its group (mode " + mode + "), and whether the group has other users cannot be checked ("
+		   + g->others + "); run: chmod g-w " + path;
+	  }
+	if (!g->others.empty ())
+	  {
+	    return path + " is writable by its group (mode " + mode + "), and the group has other users (" + g->others
 		   + "); run: chmod g-w " + path;
 	  }
       }
     return "";
   }
 
-  bool safe_parents (const string &path, uid_t script_owner, string *why)
+  /* every folder above `path`, up to / (a link among them is followed: its target folder is what counts) */
+  bool safe_parents (const string &path, uid_t script_owner, group_facts *g, string *why)
   {
     string cur = path;
     for (;;)
@@ -425,7 +459,7 @@ namespace
 	    *why = cur + " is not a folder";
 	    return false;
 	  }
-	*why = unsafe_reason (cur, st, script_owner);
+	*why = unsafe_reason (cur, st, script_owner, g);
 	if (!why->empty ())
 	  {
 	    return false;
@@ -439,21 +473,27 @@ namespace
 
   /*
    * One of the scripts of this build: "" when it is the built-in file and safe, else the error code
-   * (script_tampered, script_unsafe) with *why. keep_fd: the descriptor the file was hashed through is
-   * handed back open, so that what was checked is what runs.
+   * (script_tampered, script_unsafe) with *why. The file is taken by its real path (links resolved); the folders
+   * above the real file and the folders above the path as it is written (where a link sits) are both checked.
+   * keep_fd: the descriptor the file was hashed through is handed back open, so that what was checked is what runs.
    */
   string check_script (const string &path, const char *want, int *keep_fd, string *why)
   {
-    int fd = open (path.c_str (), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    char *rp = realpath (path.c_str (), NULL);
+    string real = rp != NULL ? rp : "";
+    free (rp);
+    int fd = real.empty () ? -1 : open (real.c_str (), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
     string hex;
     string code;
+    group_facts g;
     if (fd < 0 || fstat (fd, &st) != 0 || !S_ISREG (st.st_mode))
       {
 	code = "script_tampered";
 	*why = path + " is missing";
       }
-    else if (! (*why = unsafe_reason (path, st, st.st_uid)).empty () || !safe_parents (path, st.st_uid, why))
+    else if (! (*why = unsafe_reason (real, st, st.st_uid, &g)).empty () || !safe_parents (real, st.st_uid, &g, why)
+	     || (real != path && !safe_parents (path, st.st_uid, &g, why)))
       {
 	code = "script_unsafe";
       }
@@ -550,10 +590,7 @@ namespace
     std::istringstream in (content);
     string what, uuid, a, b;
     in >> what >> uuid >> a >> b;
-    if (!uuid.empty () && uuid == me)
-      {
-	return false;
-      }
+    bool mine = !uuid.empty () && uuid == me;
     if (what == "running")
       {
 	if (proc_start ((pid_t) atoi (a.c_str ())) == b && !b.empty ())
@@ -561,7 +598,7 @@ namespace
 	    *why = "job " + uuid + " is running";
 	    return true;
 	  }
-	if (!valid_uuid (uuid))
+	if (mine || !valid_uuid (uuid))
 	  {
 	    return false;
 	  }
@@ -576,11 +613,12 @@ namespace
     if (what == "blocked")
       {
 	*why = "job " + uuid + " stopped with rollback_blocked; roll it back first";
-	return true;
+	return !mine;
       }
     if (what == "starting" && time (NULL) - atol (a.c_str ()) < 60)
       {
-	*why = "a job is starting";
+	/* also for the job's own uuid: a second rollback or cleanup request while the first one is starting */
+	*why = mine ? "job " + uuid + " is starting" : "a job is starting";
 	return true;
       }
     return false;
@@ -663,19 +701,23 @@ namespace
     close (fd);
   }
 
-  /* a long start (the logins) must not let the reservation run out before the script takes the lock over */
-  void lock_touch (const string &uuid)
+  /*
+   * A long start (the database checks, the logins) must not let the reservation run out before the script takes
+   * the lock over: renews it. false when the lock is not this job's reservation any more.
+   */
+  bool lock_touch (const string &uuid)
   {
     string path = jobs_root () + "/lock";
     int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
     if (fd < 0)
       {
-	return;
+	return false;
       }
     flock (fd, LOCK_EX);
     string content;
     read_file (path, &content);
-    if (content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0)
+    bool ours = content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0;
+    if (ours)
       {
 	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + "\n";
 	ftruncate (fd, 0);
@@ -683,6 +725,7 @@ namespace
       }
     flock (fd, LOCK_UN);
     close (fd);
+    return ours;
   }
 
   /* ------------------------------------------------------------ starting programs */
@@ -715,10 +758,13 @@ namespace
   struct spawn_opts
   {
     int in_fd, out_fd, err_fd;	/* -1: /dev/null */
-    int keep_fd;		/* -1, or a descriptor the program gets as 3 */
+    int keep_fd, keep_fd2;	/* -1, or descriptors the program gets as 3 and 4 (4 only together with 3) */
     bool detach_twice;		/* the program belongs to init, so the manager never has to reap it */
     const vector<string> *env;	/* NULL: the manager's environment */
-    spawn_opts () : in_fd (-1), out_fd (-1), err_fd (-1), keep_fd (-1), detach_twice (false), env (NULL)
+    pid_t *detached;		/* detach_twice: the program's pid, or -1 when it could not be forked */
+    int *exec_error;		/* detach_twice: 0 when the program started, else the errno of why not */
+    spawn_opts () : in_fd (-1), out_fd (-1), err_fd (-1), keep_fd (-1), keep_fd2 (-1), detach_twice (false), env (NULL),
+      detached (NULL), exec_error (NULL)
     {
     }
   };
@@ -750,6 +796,15 @@ namespace
 	maxfd = 65536;
       }
     int devnull = open ("/dev/null", O_RDWR | O_CLOEXEC);
+    int sp[2] = { -1, -1 };
+    if (o.detach_twice && pipe2 (sp, O_CLOEXEC) != 0)
+      {
+	if (devnull >= 0)
+	  {
+	    close (devnull);
+	  }
+	return -1;
+      }
     pid_t pid = fork ();
     if (pid != 0)
       {
@@ -757,18 +812,59 @@ namespace
 	  {
 	    close (devnull);
 	  }
+	if (sp[1] >= 0)
+	  {
+	    close (sp[1]);
+	  }
+	if (sp[0] >= 0)
+	  {
+	    /* the first child sends the program's pid; then the pipe closes when the program has started (exec),
+	       or the program sends why it could not */
+	    pid_t prog = -1;
+	    int err = 0;
+	    struct pollfd pf = { sp[0], POLLIN, 0 };
+	    if (pid < 0 || poll (&pf, 1, 5000) <= 0 || read (sp[0], &prog, sizeof (prog)) != (ssize_t) sizeof (prog) || prog <= 0)
+	      {
+		prog = -1;
+		err = EAGAIN;
+	      }
+	    else if (poll (&pf, 1, 5000) <= 0)
+	      {
+		err = ETIMEDOUT;
+	      }
+	    else if (read (sp[0], &err, sizeof (err)) != (ssize_t) sizeof (err))
+	      {
+		err = 0;	/* closed without a word: it runs */
+	      }
+	    close (sp[0]);
+	    if (o.detached != NULL)
+	      {
+		*o.detached = prog;
+	      }
+	    if (o.exec_error != NULL)
+	      {
+		*o.exec_error = err;
+	      }
+	  }
 	return pid;
       }
     /* child */
     setsid ();
-    if (o.detach_twice && fork () != 0)
+    if (o.detach_twice)
       {
-	_exit (0);
+	pid_t prog = fork ();
+	if (prog != 0)
+	  {
+	    ssize_t n = write (sp[1], &prog, sizeof (prog));
+	    (void) n;
+	    _exit (0);
+	  }
       }
     /* the sources go above the numbers they are copied to, so no copy overwrites a source */
-    int src[4] = { o.in_fd, o.out_fd, o.err_fd, o.keep_fd };
+    int src[5] = { o.in_fd, o.out_fd, o.err_fd, o.keep_fd, o.keep_fd2 };
     int dn = fcntl (devnull, F_DUPFD, 10);
-    for (int i = 0; i < 4; i++)
+    int status_fd = sp[1] >= 0 ? fcntl (sp[1], F_DUPFD_CLOEXEC, 10) : -1;
+    for (int i = 0; i < 5; i++)
       {
 	if (src[i] >= 0)
 	  {
@@ -779,13 +875,23 @@ namespace
       {
 	dup2 (src[i] >= 0 ? src[i] : dn, i);
       }
+    long first = 3;
     if (src[3] >= 0)
       {
 	dup2 (src[3], 3);
+	first = 4;
+	if (src[4] >= 0)
+	  {
+	    dup2 (src[4], 4);
+	    first = 5;
+	  }
       }
-    for (long fd = src[3] >= 0 ? 4 : 3; fd < maxfd; fd++)
+    for (long fd = first; fd < maxfd; fd++)
       {
-	close ((int) fd);
+	if (fd != status_fd)
+	  {
+	    close ((int) fd);
+	  }
       }
     /* nothing of the manager's signal settings goes along: an ignored signal would stay ignored in the program
        and in what it starts (a script could not even trap it) */
@@ -800,7 +906,37 @@ namespace
     sigemptyset (&none);
     sigprocmask (SIG_SETMASK, &none, NULL);
     execve (av[0], av.data (), envp);
+    if (status_fd >= 0)
+      {
+	int e = errno;
+	ssize_t n = write (status_fd, &e, sizeof (e));
+	(void) n;
+      }
     _exit (127);
+  }
+
+  /*
+   * 1: the child has ended (*st is its status). 2: it is gone and left no status (SIGCHLD is ignored in this
+   * process, so the kernel took it): nothing may be signalled by its pid any more. 0: it is still there.
+   */
+  int child_ended (pid_t pid, int *st, bool wait_for_it)
+  {
+    for (;;)
+      {
+	pid_t r = waitpid (pid, st, wait_for_it ? 0 : WNOHANG);
+	if (r == pid)
+	  {
+	    return 1;
+	  }
+	if (r == 0)
+	  {
+	    return 0;
+	  }
+	if (errno != EINTR)
+	  {
+	    return 2;
+	  }
+      }
   }
 
   void close_fd (int *fd)
@@ -852,16 +988,18 @@ namespace
     int rfd[2] = { op[0], ep[0] };
     string *dst[2] = { out, err };
     size_t sent = 0;
-    bool exited = false, timed_out = false;
+    bool exited = false, timed_out = false, no_status = false;
     int st = 0;
     long long end = now_ms () + (long long) (limit_sec * 1000), drain_end = 0;
     char buf[4096];
     for (;;)
       {
 	long long now = now_ms ();
-	if (!exited && waitpid (pid, &st, WNOHANG) == pid)
+	int ended = exited ? 0 : child_ended (pid, &st, false);
+	if (ended != 0)
 	  {
 	    exited = true;
+	    no_status = ended == 2;
 	    drain_end = now + 300;	/* something it started may still hold the pipes: do not wait for that */
 	  }
 	if (exited && ((rfd[0] < 0 && rfd[1] < 0) || now >= drain_end))
@@ -872,7 +1010,7 @@ namespace
 	  {
 	    kill (-pid, SIGKILL);
 	    kill (pid, SIGKILL);
-	    waitpid (pid, &st, 0);
+	    child_ended (pid, &st, true);
 	    timed_out = true;
 	    break;
 	  }
@@ -942,7 +1080,7 @@ namespace
       {
 	return -2;
       }
-    return WIFEXITED (st) ? WEXITSTATUS (st) : -1;
+    return !no_status && WIFEXITED (st) ? WEXITSTATUS (st) : -1;
   }
 
   struct node_in
@@ -963,6 +1101,7 @@ namespace
 	*bad = string (key) + " (must be an array)";
 	return false;
       }
+    out->reserve (out->size () + arr.size ());	/* no growth while passwords are in it (the old block is not wiped) */
     for (Json::UInt i = 0; i < arr.size (); i++)
       {
 	Json::Value &e = arr[i];
@@ -981,6 +1120,10 @@ namespace
 	n.role = with_role ? req_str (e, "role") : "";
 	n.host = req_str (e, "host");
 	n.port = req_str (e, "ssh_port", "22");
+	if (valid_port (n.port))
+	  {
+	    n.port = plain_port (n.port);
+	  }
 	n.user = req_str (e, "os_user");
 	n.fp = req_str (e, "hostkey_sha256");
 	bool ok = true;
@@ -1020,6 +1163,7 @@ namespace
 	    return false;
 	  }
 	out->push_back (n);
+	wipe (n.pw);		/* the copy in the list is the only one */
       }
     return true;
   }
@@ -1072,6 +1216,7 @@ namespace
     pid_t pid = forkpty (&master, NULL, NULL, NULL);
     if (pid < 0)
       {
+	wipe (password);
 	*msg = "cannot open a pseudo terminal";
 	return "failed";
       }
@@ -1203,7 +1348,7 @@ namespace
       { "port_timeout", "Check the firewall and the network path to the node." },
       { "hostkey_mismatch", "Find out why the node's host key changed, then confirm the fingerprint again." },
       { "no_password_auth", "Allow PasswordAuthentication or KbdInteractiveAuthentication in the node's sshd." },
-      { "auth_failed", "Check the account and the password. A locked account (faillock) and sshd's AllowUsers refuse a login the same way." },
+      { "auth_failed", "Check the password. If it is right, ask the node's administrator whether the account is locked or may log in." },
       { "remote_shell_failed", "Check the account's login shell on the node." },
       { "cubrid_not_found", "Enter the account that CUBRID is installed for." },
       { "node_script_missing", "Check the node's CUBRID package: it has to include the manager server." },
@@ -1276,10 +1421,26 @@ namespace
    * settings (crypto policies) still are, after ours - the first value of a setting wins. Every way to log in is
    * off: a command that finds its ControlMaster gone ends with 255 instead of trying a login of its own.
    */
+  string system_ssh_include ()
+  {
+    /* ssh refuses a settings file that includes a file it cannot read, or one that others can write: a system
+       file in such a state is left out (its settings are then not applied) rather than failing every call */
+    const char *sys = "/etc/ssh/ssh_config";
+    struct stat st;
+    if (stat (sys, &st) != 0 || !S_ISREG (st.st_mode) || access (sys, R_OK) != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0
+	|| (st.st_uid != 0 && st.st_uid != getuid ()))
+      {
+	return "";
+      }
+    return string ("Include ") + sys + "\n";
+  }
+
   string common_ssh_config ()
   {
-    return "Host *\n"
+    return string ("Host *\n"
 	   "  IgnoreUnknown ChallengeResponseAuthentication\n"
+	   "  LogLevel INFO\n"
+	   "  CanonicalizeHostname no\n"
 	   "  ControlMaster no\n"
 	   "  BatchMode yes\n"
 	   "  PubkeyAuthentication no\n"
@@ -1299,8 +1460,7 @@ namespace
 	   "  ForwardAgent no\n"
 	   "  ForwardX11 no\n"
 	   "  ClearAllForwardings yes\n"
-	   "  EscapeChar none\n"
-	   "Include /etc/ssh/ssh_config\n";
+	   "  EscapeChar none\n") + system_ssh_include ();
   }
 
   bool write_file (const string &path, const string &data, mode_t mode)
@@ -1327,6 +1487,7 @@ namespace
     string code, message;	/* code: "ok" or an error code */
     vector<host_key> keys;	/* what the node offers */
     host_key key;		/* the confirmed one */
+    string alias;		/* the name the confirmed key is kept under (HostKeyAlias) */
     string alg, kh, ctl, auth, log;
     bool master;		/* a ControlMaster was started */
     node_result () : master (false)
@@ -1378,29 +1539,36 @@ namespace
 
   /*
    * The host key algorithms this server's ssh settings allow (the system's crypto policy comes in through the
-   * settings file). Empty when ssh does not tell: then nothing is left out.
+   * settings file). An empty list when ssh does not tell: then nothing is left out. false when ssh cannot read
+   * the settings at all (*err: what it said): no ssh call of the run would work then.
    */
-  vector<string> allowed_hostkey_algs (const ssh_tools &t, const string &cfg)
+  bool allowed_hostkey_algs (const ssh_tools &t, const string &cfg, vector<string> *algs, string *err)
   {
-    string out;
+    string out, e;
     vector<string> env = ssh_env ({ });
-    run_cmd ({ t.ssh, "-F", cfg, "-G", "ha_node" }, &env, NULL, &out, NULL, 5);
+    algs->clear ();
+    if (run_cmd ({ t.ssh, "-F", cfg, "-G", "ha_node" }, &env, NULL, &out, &e, 5) != 0)
+      {
+	*err = last_line (e);
+	return false;
+      }
     for (const string &l : split (out, '\n'))
       {
 	if (l.compare (0, 18, "hostkeyalgorithms ") == 0)
 	  {
-	    vector<string> algs = split (trim (l.substr (18)), ',');
-	    for (const string &a : algs)
+	    *algs = split (trim (l.substr (18)), ',');
+	    for (const string &a : *algs)
 	      {
 		if (a.empty () || a[0] == '+' || a[0] == '-' || a[0] == '^')
 		  {
-		    return { };
+		    algs->clear ();
+		    break;
 		  }
 	      }
-	    return algs;
+	    break;
 	  }
       }
-    return { };
+    return true;
   }
 
   bool fips_mode ()
@@ -1485,25 +1653,49 @@ namespace
 	set_error (r, "name_unresolved", "the name cannot be resolved on this server");
 	return;
       }
-    string out, err;
-    vector<string> env = ssh_env ({ });
-    double limit = (double) (deadline - now_ms ()) / 1000;
-    run_cmd ({ t.keyscan, "-T", "10", "-p", r->port, r->host }, &env, NULL, &out, &err, limit > 12 ? 12 : limit < 1 ? 1 : limit);
-    for (const string &line : split (out, '\n'))
+    auto scan = [&] ()
+    {
+      string out, err;
+      vector<string> env = ssh_env ({ });
+      double limit = (double) (deadline - now_ms ()) / 1000;
+      run_cmd ({ t.keyscan, "-T", "10", "-p", r->port, r->host }, &env, NULL, &out, &err, limit > 12 ? 12 : limit < 1 ? 1 : limit);
+      for (const string &line : split (out, '\n'))
+	{
+	  std::istringstream in (line);
+	  string spec;
+	  host_key k;
+	  in >> spec >> k.type >> k.b64;
+	  if (spec.empty () || spec[0] == '#' || k.b64.empty ())
+	    {
+	      continue;
+	    }
+	  k.fp = key_fingerprint (k.b64);
+	  bool have = k.fp.empty ();
+	  for (const host_key &old : r->keys)
+	    {
+	      have = have || (old.type == k.type && old.fp == k.fp);
+	    }
+	  if (!have)
+	    {
+	      r->keys.push_back (k);
+	    }
+	}
+    };
+    auto has_key = [&] (const string &fp)
+    {
+      for (const host_key &k : r->keys)
+	{
+	  if (k.fp == fp)
+	    {
+	      return true;
+	    }
+	}
+      return false;
+    };
+    scan ();
+    if (!r->keys.empty () && !want.empty () && !has_key (want))
       {
-	std::istringstream in (line);
-	string spec;
-	host_key k;
-	in >> spec >> k.type >> k.b64;
-	if (spec.empty () || spec[0] == '#' || k.b64.empty ())
-	  {
-	    continue;
-	  }
-	k.fp = key_fingerprint (k.b64);
-	if (!k.fp.empty ())
-	  {
-	    r->keys.push_back (k);
-	  }
+	scan ();	/* one key type may have missed its answer: a key that is merely missing is not a changed key */
       }
     if (r->keys.empty ())
       {
@@ -1565,13 +1757,13 @@ namespace
 		   " check the node again and confirm the key shown then");
 	return;
       }
-    string name = r->host;
-    for (char &c : name)
+    /* kept under a name of our own (HostKeyAlias), so nothing depends on how ssh spells a host and a port */
+    r->alias = r->host + "_" + r->port;
+    for (char &c : r->alias)
       {
 	c = (char) tolower ((unsigned char) c);
       }
-    string spec = r->port == "22" ? name : "[" + name + "]:" + r->port;
-    if (!write_file (kh, spec + " " + match->type + " " + match->b64 + "\n", 0600))
+    if (!write_file (kh, r->alias + " " + match->type + " " + match->b64 + "\n", 0600))
       {
 	set_error (r, "ssh_failed", "cannot write " + kh);
       }
@@ -1581,7 +1773,7 @@ namespace
   vector<string> node_opts (const string &cfg, const node_result &r, bool with_master)
   {
     return { "-F", cfg, "-o", "ControlPath=" + (with_master ? r.ctl : string ("none")), "-o", "UserKnownHostsFile=" + r.kh,
-	     "-o", "HostKeyAlgorithms=" + r.alg, "-p", r.port, "-l", r.user
+	     "-o", "HostKeyAlgorithms=" + r.alg, "-o", "HostKeyAlias=" + r.alias, "-p", r.port, "-l", r.user
 	   };
   }
 
@@ -1632,10 +1824,11 @@ namespace
       }
   }
 
-  bool master_alive (const ssh_tools &t, const string &ctl)
+  bool master_alive (const ssh_tools &t, const string &ctl, double limit_sec)
   {
     vector<string> env = ssh_env ({ });
-    return run_cmd ({ t.ssh, "-F", "/dev/null", "-o", "ControlPath=" + ctl, "-O", "check", "ha_node" }, &env, NULL, NULL, NULL, 5) == 0;
+    return run_cmd ({ t.ssh, "-F", "/dev/null", "-o", "ControlPath=" + ctl, "-O", "check", "ha_node" }, &env, NULL, NULL, NULL,
+		    limit_sec) == 0;
   }
 
   void master_exit (const ssh_tools &t, const string &ctl)
@@ -1686,7 +1879,7 @@ namespace
     o.env = &env;
     pid_t pid = spawn (argv, o);
     close_fd (&log_fd);
-    if (pid < 0)
+    if (pid <= 0)
       {
 	unlink (fifo.c_str ());
 	wipe (pw);
@@ -1698,16 +1891,10 @@ namespace
       {
 	end = deadline;
       }
-    enum { WAIT_ASK, GIVEN, GIVEN_AND_READ } state = WAIT_ASK;
-    bool exited = false, asked_more = false, timed_out = false;
-    int st = 0;
-    while (!exited)
+    bool given = false, asked_more = false, timed_out = false, no_fifo = false;
+    int st = 0, ended = 0;
+    while ((ended = child_ended (pid, &st, false)) == 0)
       {
-	if (waitpid (pid, &st, WNOHANG) == pid)
-	  {
-	    exited = true;
-	    break;
-	  }
 	if (now_ms () >= end)
 	  {
 	    timed_out = true;
@@ -1715,35 +1902,48 @@ namespace
 	else
 	  {
 	    int w = open (fifo.c_str (), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-	    if (w >= 0)
+	    if (w >= 0 && !given)
 	      {
-		if (state == WAIT_ASK)
+		/*
+		 * askpass reads. Before the password goes out the path gets a new FIFO: the reader keeps the one
+		 * it has open, and whoever opens the path from now on is a second question, never this reader.
+		 */
+		string next = fifo + ".n";
+		if (mkfifo (next.c_str (), 0600) != 0 || rename (next.c_str (), fifo.c_str ()) != 0)
+		  {
+		    unlink (next.c_str ());
+		    no_fifo = true;
+		  }
+		else
 		  {
 		    string line = pw + "\n";
 		    ssize_t n = write (w, line.data (), line.size ());
 		    (void) n;
 		    wipe (line);
-		    wipe (pw);
-		    state = GIVEN;
+		    given = true;
 		  }
-		else if (state == GIVEN_AND_READ)
-		  {
-		    /* ssh goes first, askpass with it: an empty answer must not reach the node as a second try */
-		    asked_more = true;
-		    kill (-pid, SIGKILL);
-		  }
+		wipe (pw);
+	      }
+	    else if (w >= 0)
+	      {
+		asked_more = true;
+	      }
+	    if (asked_more || no_fifo)
+	      {
+		/* ssh goes first, askpass with it: nothing, not even an empty answer, reaches the node */
+		kill (-pid, SIGKILL);
+		kill (pid, SIGKILL);
+	      }
+	    if (w >= 0)
+	      {
 		close (w);
 	      }
-	    else if (state == GIVEN)
-	      {
-		state = GIVEN_AND_READ; /* the first reader has gone */
-	      }
 	  }
-	if (asked_more || timed_out)
+	if (asked_more || timed_out || no_fifo)
 	  {
 	    kill (-pid, SIGKILL);
 	    kill (pid, SIGKILL);
-	    waitpid (pid, &st, 0);
+	    ended = child_ended (pid, &st, true);
 	    break;
 	  }
 	poll (NULL, 0, 20);
@@ -1752,20 +1952,30 @@ namespace
     wipe (pw);
     string log;
     read_file (r->log, &log);
+    /* what is left of the run's time for the checks after the login */
+    auto left = [&] (double most)
+    {
+      double l = (double) (deadline - now_ms ()) / 1000;
+      return l > most ? most : l < 1 ? 1 : l;
+    };
     if (asked_more)
       {
 	set_error (r, "auth_failed", "the node asked for more than the password (a one-time code or a new password);"
 		   " only a login with the password alone is supported");
       }
+    else if (no_fifo)
+      {
+	set_error (r, "ssh_failed", "cannot create a file in " + dir);
+      }
     else if (timed_out)
       {
-	set_error (r, "login_timeout", state == WAIT_ASK ? "the login did not get as far as the password in time (step: login)"
+	set_error (r, "login_timeout", !given ? "the login did not get as far as the password in time (step: login)"
 		   : "the node did not answer the password in time (step: login)");
       }
-    else if (WIFEXITED (st) && WEXITSTATUS (st) == 0)
+    else if ((ended == 1 && WIFEXITED (st) && WEXITSTATUS (st) == 0) || (ended == 2 && master_alive (t, r->ctl, left (5))))
       {
 	r->master = true;
-	if (!master_alive (t, r->ctl))
+	if (!master_alive (t, r->ctl, left (5)))
 	  {
 	    set_error (r, "ssh_failed", "the connection closed right after the login");
 	  }
@@ -1777,7 +1987,7 @@ namespace
 	    cmd.insert (cmd.end (), { "-T", r->host, "true" });
 	    string out, err;
 	    vector<string> cenv = ssh_env ({ });
-	    run_cmd (cmd, &cenv, NULL, &out, &err, 10);
+	    run_cmd (cmd, &cenv, NULL, &out, &err, left (10));
 	    if ((out + err).find ("Password change required") != string::npos)
 	      {
 		set_error (r, "auth_failed", "the password of " + r->user + " has expired on the node; change it there first");
@@ -1786,15 +1996,16 @@ namespace
       }
     else if (log.find ("Permission denied") != string::npos || log.find ("Too many authentication failures") != string::npos)
       {
-	if (state == WAIT_ASK)
+	if (!given)
 	  {
 	    set_error (r, "ssh_failed", "the password was not asked for (" + last_line (log) + ")");
 	  }
 	else
 	  {
 	    /* ssh says the same for all of these; only the node's sshd log tells them apart */
-	    set_error (r, "auth_failed", "the node refused the login of " + r->user
-		       + " (wrong password, locked account, or an account sshd does not let in)");
+	    set_error (r, "auth_failed", "the node refused the login of " + r->user + ": a wrong password, a locked account (faillock),"
+		       " an account that may not log in (AllowUsers, DenyUsers, pam_access), an expired password, or too many"
+		       " tries (MaxAuthTries)");
 	  }
       }
     else
@@ -1803,8 +2014,11 @@ namespace
       }
   }
 
-  /* a new folder for the ControlMaster sockets of one run: $CUBRID/tmp/hs<8 hex>, ours alone */
-  string make_control_dir ()
+  /*
+   * a new folder for the ControlMaster sockets of one run: $CUBRID/tmp/hs<8 hex>, ours alone. `owner` (the job
+   * or check folder the run belongs to) is noted in it, for the sweep that ends what nobody else will end.
+   */
+  string make_control_dir (const string &owner)
   {
     mkdir ((cubrid_dir () + "/tmp").c_str (), 0755);
     for (int i = 0; i < 5; i++)
@@ -1812,6 +2026,7 @@ namespace
 	string d = cubrid_dir () + "/tmp/hs" + random_hex (4);
 	if (mkdir (d.c_str (), 0700) == 0)
 	  {
+	    write_file (d + "/owner", owner + "\n", 0600);
 	    return d;
 	  }
       }
@@ -1829,7 +2044,7 @@ namespace
   void remove_control_dir (const ssh_tools &t, const string &d)
   {
     string prefix = cubrid_dir () + "/tmp/hs";
-    if (d.compare (0, prefix.size (), prefix) != 0 || d.find ('/', prefix.size ()) != string::npos || !valid_path (d))
+    if (d.compare (0, prefix.size (), prefix) != 0 || d.find ('/', prefix.size ()) != string::npos || d.size () <= prefix.size ())
       {
 	return;
       }
@@ -1894,6 +2109,62 @@ namespace
     end_old_masters (dir);
   }
 
+  /*
+   * ControlMaster folders nobody else will end: of a manager that stopped in the middle of the logins, or of a
+   * job whose watcher and whose status calls both went away. Older than two minutes, and not the current
+   * folder of a job that still runs or is watched. Called when a new check or job starts.
+   */
+  void sweep_control_dirs ()
+  {
+    ssh_tools t;
+    string missing, tmp = cubrid_dir () + "/tmp", root = jobs_root () + "/";
+    find_ssh_tools (&t, &missing);
+    vector<string> found;
+    DIR *dp = opendir (tmp.c_str ());
+    if (dp == NULL)
+      {
+	return;
+      }
+    struct dirent *e;
+    while ((e = readdir (dp)) != NULL)
+      {
+	string name = e->d_name;
+	if (name.size () == 10 && name.compare (0, 2, "hs") == 0 && name.find_first_not_of ("0123456789abcdef", 2) == string::npos)
+	  {
+	    found.push_back (tmp + "/" + name);
+	  }
+      }
+    closedir (dp);
+    for (const string &d : found)
+      {
+	struct stat st;
+	if (lstat (d.c_str (), &st) != 0 || !S_ISDIR (st.st_mode) || st.st_uid != getuid () || time (NULL) - st.st_mtime < 120)
+	  {
+	    continue;
+	  }
+	string owner;
+	read_file (d + "/owner", &owner);
+	owner = trim (owner);
+	string base = owner.compare (0, root.size (), root) == 0 ? owner.substr (root.size ()) : "";
+	if (valid_uuid (base) && trim (state_of (owner, "control_dir")) == d)
+	  {
+	    std::map<string, string> job = key_values (state_of (owner, "job"));
+	    std::istringstream ws (state_of (owner, "watch_pid"));
+	    string wpid, wstart;
+	    ws >> wpid >> wstart;
+	    bool running = job["status"] == "running" && !job["pid_start"].empty ()
+			   && proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"];
+	    bool watched = !wstart.empty () && proc_start ((pid_t) atoi (wpid.c_str ())) == wstart;
+	    if (running || watched)
+	      {
+		continue;
+	      }
+	  }
+	LOG_INFO ("ha_add_nodes: ending the ssh connections left in %s (of %s)", d.c_str (), owner.c_str ());
+	remove_control_dir (t, d);
+      }
+  }
+
   struct login_set
   {
     ssh_tools tools;
@@ -1908,13 +2179,19 @@ namespace
     for (const node_result &r : nodes)
       {
 	s += "Host " + r.host + "\n  HostName " + r.host + "\n	Port " + r.port + "\n  User " + r.user + "\n  ControlPath " + r.ctl
-	     + "\n  UserKnownHostsFile " + r.kh + "\n  HostKeyAlgorithms " + r.alg + "\n";
+	     + "\n  UserKnownHostsFile " + r.kh + "\n  HostKeyAlgorithms " + r.alg + "\n  HostKeyAlias " + r.alias + "\n";
       }
     return s + common_ssh_config ();
   }
 
+  void check_node (const ssh_tools &t, const string &cfg, node_result *r, std::map<string, string> *kv,
+		   const string &local_version, double limit_sec);
+  string quick_version ();
+
   /*
    * C3: logs in to every node (the nodes side by side, one login try each) and leaves a ControlMaster per node.
+   * After its login a node's CUBRID version and node script (sha256, owner, permissions) are read by a shell of
+   * our own, so that nothing of a node's script runs before it has been checked.
    * true: all are in, and the run's settings file is written. false: *code and *message say why (the first node
    * that failed), the nodes that did get in are logged out again. s->nodes has every node's result either way.
    * dir: where the run's files go (settings, known_hosts, login logs); the passwords in `nodes` are wiped.
@@ -1943,15 +2220,26 @@ namespace
       }
     s->run = random_hex (4);
     s->cfg = dir + "/ssh_config." + s->run;
-    s->ctl_dir = make_control_dir ();
-    if (s->ctl_dir.empty () || !write_file (s->cfg, common_ssh_config (), 0600))
+    s->ctl_dir = make_control_dir (dir);
+    /* the folder is on record before the first login, so that whatever happens to the manager it can be found */
+    if (s->ctl_dir.empty () || !write_file (s->cfg, common_ssh_config (), 0600)
+	|| !write_file (dir + "/control_dir", s->ctl_dir + "\n", 0600))
       {
+	remove_control_dir (s->tools, s->ctl_dir);
 	return fail ("ssh_failed", "cannot create the files of the run under " + cubrid_dir () + "/tmp");
       }
     s->nodes.assign (nodes.size (), node_result ());
-    vector<string> allowed = allowed_hostkey_algs (s->tools, s->cfg);
-    /* every step has its own limit (12 + 12 + 20 + 5 seconds); the whole is as long as their sum */
-    long long deadline = now_ms () + 50000;
+    vector<string> allowed;
+    if (!allowed_hostkey_algs (s->tools, s->cfg, &allowed, &why))
+      {
+	remove_control_dir (s->tools, s->ctl_dir);
+	unlink ((dir + "/control_dir").c_str ());
+	return fail ("ssh_failed", "this server's ssh settings cannot be read: " + why);
+      }
+    /* every step has its own limit (keys 12, methods 12, login 20, checks after it); the whole stays under the
+       minute a screen waits for an answer */
+    string local_version = quick_version ();
+    long long deadline = now_ms () + 55000;
     auto one = [&] (size_t i)
     {
       node_result *r = &s->nodes[i];
@@ -1976,6 +2264,14 @@ namespace
       if (r->code == "ok")
 	{
 	  master_login (s->tools, s->cfg, dir, r, nodes[i].pw, deadline);
+	}
+      if (r->code == "ok")
+	{
+	  /* the node's CUBRID and its node script, read by a shell of our own before anything of the node's
+	     script runs: checked first, run afterwards */
+	  std::map<string, string> kv;
+	  double left = (double) (deadline - now_ms ()) / 1000;
+	  check_node (s->tools, s->cfg, r, &kv, local_version, left > 15 ? 15 : left < 1 ? 1 : left);
 	}
       wipe (nodes[i].pw);
     };
@@ -2008,12 +2304,15 @@ namespace
     if (bad == NULL && !write_file (s->cfg, run_ssh_config (s->nodes), 0600))
       {
 	remove_control_dir (s->tools, s->ctl_dir);
+	unlink ((dir + "/control_dir").c_str ());
 	return fail ("ssh_failed", "cannot write " + s->cfg);
       }
     if (bad != NULL)
       {
+	string c = bad->code, m = bad->message;
 	remove_control_dir (s->tools, s->ctl_dir);
-	return fail (bad->code, bad->message);
+	unlink ((dir + "/control_dir").c_str ());
+	return fail (c, m);
       }
     return true;
   }
@@ -2021,8 +2320,8 @@ namespace
   /* the files a run left in a job folder (settings, known_hosts, login logs) */
   void remove_run_files (const string &dir, const string &run)
   {
-    DIR *dp = opendir (dir.c_str ());
-    if (dp == NULL || run.empty ())
+    DIR *dp = run.empty () ? NULL : opendir (dir.c_str ());
+    if (dp == NULL)
       {
 	return;
       }
@@ -2168,19 +2467,26 @@ printf '%s\n' "$e"
 c=$(printf '%s\n' "$e" | sed -n 's/^CUBRID=//p' | head -1)
 f="$c/share/cms/ha_node.sh"
 if [ -n "$c" ] && [ -f "$f" ]; then
-  echo "NODE_SCRIPT_SHA256=$(sha256sum "$f" | cut -d' ' -f1)"
-  echo "NODE_SCRIPT_VERSION=$(sed -n 's/^SCRIPT_VERSION=//p' "$f" | head -1)"
+  rf=$(readlink -f "$f")
+  echo "NODE_SCRIPT_SHA256=$(sha256sum "$rf" | cut -d' ' -f1)"
+  echo "NODE_SCRIPT_VERSION=$(sed -n 's/^SCRIPT_VERSION=//p' "$rf" | head -1)"
   echo "NODE_UID=$(id -u)"
-  o=$(stat -c %u "$f")
+  o=$(stat -c %u "$rf")
   on=$(getent passwd "$o" | cut -d: -f1)
   g=$(getent passwd "$o" | cut -d: -f4)
   echo "OWNER_GID=$g"
-  echo "GROUP_OTHERS=$( { getent group "$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "$on"; getent passwd | awk -F: -v g="$g" -v o="$o" '$4 == g && $3 != o { print $1 }'; } | sed '/^$/d' | sort -u | tr '\n' ' ')"
-  p=$f
-  while :; do
-    echo "PERM=$(stat -c '%u %g %a' "$p") $p"
-    [ "$p" = / ] && break
-    p=$(dirname "$p")
+  if all=$(getent passwd) && [ -n "$on" ]; then
+    echo "GROUP_KNOWN=yes"
+    echo "GROUP_OTHERS=$( { getent group "$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "$on"; printf '%s\n' "$all" | awk -F: -v g="$g" -v o="$o" '$4 == g && $3 != o { print $1 }'; } | sed '/^$/d' | sort -u | tr '\n' ' ')"
+  else
+    echo "GROUP_KNOWN=no"
+  fi
+  for p in "$rf" "$f"; do
+    while :; do
+      echo "PERM=$(stat -L -c '%u %g %a' "$p") $p"
+      [ "$p" = / ] && break
+      p=$(dirname "$p")
+    done
   done
 elif [ -n "$c" ]; then
   echo "NODE_SCRIPT_SHA256=missing"
@@ -2190,7 +2496,7 @@ echo "CHECK_DONE=yes"
 
   /* after the login: the node's name, CUBRID and node script, through the ControlMaster. Fills *kv. */
   void check_node (const ssh_tools &t, const string &cfg, node_result *r, std::map<string, string> *kv,
-		   const string &local_version)
+		   const string &local_version, double limit_sec)
   {
     vector<string> argv = { t.ssh };
     vector<string> opts = node_opts (cfg, *r, true);
@@ -2198,7 +2504,7 @@ echo "CHECK_DONE=yes"
     argv.insert (argv.end (), { "-T", r->host, "/bin/sh" });
     string in = NODE_QUERY, out, err;
     vector<string> env = ssh_env ({ });
-    int rc = run_cmd (argv, &env, &in, &out, &err, 20);
+    int rc = run_cmd (argv, &env, &in, &out, &err, limit_sec);
     *kv = key_values (out);
     string rel, bad_perm;
     for (const string &l : split (out, '\n'))
@@ -2212,7 +2518,9 @@ echo "CHECK_DONE=yes"
 	    /*
 	     * PERM=<uid> <gid> <octal mode> <path>: the same rule as for this server's scripts (unsafe_reason):
 	     * the node's account or root, no write for others, group write only for the primary group of the
-	     * script's owner when that group has no other user (OWNER_GID, GROUP_OTHERS)
+	     * script's owner when that group has no other user (OWNER_GID, GROUP_OTHERS; GROUP_KNOWN=no: the node
+	     * could not list its accounts, so nothing is assumed). The lines cover the folders above the real
+	     * file and above the path as it is written (where a link sits).
 	     */
 	    std::istringstream ps (l.substr (5));
 	    string uid, gid, mode, path;
@@ -2233,6 +2541,11 @@ echo "CHECK_DONE=yes"
 	      {
 		bad_perm = path + " is writable by its group (mode " + mode + ", gid " + gid
 			   + "), which is not the primary group of the script's owner; run on the node: chmod g-w " + path;
+	      }
+	    else if ((m & 020) != 0 && (*kv)["GROUP_KNOWN"] != "yes")
+	      {
+		bad_perm = path + " is writable by its group (mode " + mode + "), and whether the group has other users cannot be"
+			   " checked (getent passwd failed on the node); run on the node: chmod g-w " + path;
 	      }
 	    else if ((m & 020) != 0 && !others.empty ())
 	      {
@@ -2270,10 +2583,11 @@ echo "CHECK_DONE=yes"
       }
     else if ((*kv)["NODE_SCRIPT_SHA256"] != HA_NODE_SHA256)
       {
-	if ((*kv)["NODE_SCRIPT_VERSION"] != script_version_in ("\n" + local_script))
+	/* both read the same way (quotes and blanks around the value do not count) */
+	string theirs = script_version_in ("SCRIPT_VERSION=" + (*kv)["NODE_SCRIPT_VERSION"]), ours = script_version_in (local_script);
+	if (theirs != ours)
 	  {
-	    set_error (r, "node_script_version_mismatch", "ha_node.sh is version " + (*kv)["NODE_SCRIPT_VERSION"]
-		       + ", this server has " + script_version_in ("\n" + local_script));
+	    set_error (r, "node_script_version_mismatch", "ha_node.sh is version " + theirs + ", this server has " + ours);
 	  }
 	else
 	  {
@@ -2307,11 +2621,18 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
   string host = req_str (request, "host"), port = req_str (request, "ssh_port", "22"), user = req_str (request, "os_user");
   string fp = req_str (request, "hostkey_sha256");
   if (!valid_name (host) || !valid_port (port) || !valid_name (user) || (!fp.empty () && !valid_fp (fp))
-      || pw.find ('\n') != string::npos || cubrid_dir ().empty ())
+      || pw.find ('\n') != string::npos)
     {
       wipe (pw);
       return fail_resp (response, "invalid host, ssh_port, os_user or hostkey_sha256");
     }
+  if (!valid_path (cubrid_dir ()))
+    {
+      wipe (pw);
+      return fail_resp (response, "CUBRID is not set for the manager, or its path has characters this feature does not support");
+    }
+  port = plain_port (port);
+  sweep_control_dirs ();
   ssh_tools t;
   node_result r;
   std::map<string, string> kv;
@@ -2322,7 +2643,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
   r.code = "ok";
   string dir = jobs_root () + "/check." + random_hex (6), ctl_dir;
   string cfg = dir + "/ssh_config";
-  long long deadline = now_ms () + 50000;
+  long long deadline = now_ms () + 55000;
   if (!find_ssh_tools (&t, &missing))
     {
       r.code = "local_ssh_missing";
@@ -2332,9 +2653,15 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
     {
       set_error (&r, "ssh_failed", "cannot create " + dir);
     }
+  vector<string> allowed;
+  if (r.code == "ok" && !allowed_hostkey_algs (t, cfg, &allowed, &why))
+    {
+      r.code = "ssh_failed";
+      r.message = "this server's ssh settings cannot be read: " + why;
+    }
   if (r.code == "ok")
     {
-      scan_node (t, allowed_hostkey_algs (t, cfg), fp, dir + "/known_hosts", &r, deadline);
+      scan_node (t, allowed, fp, dir + "/known_hosts", &r, deadline);
     }
   if (r.code == "ok" && pw.empty ())
     {
@@ -2352,7 +2679,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
     }
   if (r.code == "ok")
     {
-      ctl_dir = make_control_dir ();
+      ctl_dir = make_control_dir (dir);
       r.ctl = ctl_dir + "/0";
       r.log = dir + "/login.log";
       if (ctl_dir.empty ())
@@ -2376,7 +2703,8 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
   if (r.code == "ok")
     {
       local_version = quick_version ();
-      check_node (t, cfg, &r, &kv, local_version);
+      double left = (double) (deadline - now_ms ()) / 1000;
+      check_node (t, cfg, &r, &kv, local_version, left > 15 ? 15 : left < 1 ? 1 : left);
     }
   if (!ctl_dir.empty ())
     {
@@ -2424,11 +2752,13 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
   string action = req_str (request, "action");
   vector<node_in> news, olds;
   string bad, why;
-  int script_fd = -1;
+  int script_fd = -1, watch_fd = -1;
   string lock_prev;
   bool ok_new = read_nodes (request, "new_nodes", true, &news, &bad);
   bool ok_old = ok_new && read_nodes (request, "existing_nodes", false, &olds, &bad);
-  vector<node_in> all = news;
+  vector<node_in> all;
+  all.reserve (news.size () + olds.size ());	/* no growth while passwords are in it */
+  all.insert (all.end (), news.begin (), news.end ());
   all.insert (all.end (), olds.begin (), olds.end ());
   auto give_up = [&] (const string &note)
   {
@@ -2436,6 +2766,7 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
     wipe_nodes (olds);
     wipe_nodes (all);
     close_fd (&script_fd);
+    close_fd (&watch_fd);
     return fail_resp (response, note);
   };
   /* a failure with a code: what the screen shows per cause */
@@ -2454,18 +2785,24 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
     {
       return give_up ("invalid action (plan, run, rollback or cleanup)");
     }
-  if (cubrid_dir ().empty ())
+  if (!valid_path (cubrid_dir ()))
     {
-      return give_up ("CUBRID is not set for the manager");
+      return give_up ("CUBRID is not set for the manager, or its path has characters this feature does not support");
     }
-  /* the scripts of this build only; ha_add_nodes.sh stays open and is run through this descriptor (C4) */
-  const char *others[][2] = { { "ha_node.sh", HA_NODE_SHA256 }, { "ha_askpass.sh", HA_ASKPASS_SHA256 },
-    { "ha_watch.sh", HA_WATCH_SHA256 }
-  };
+  /* the scripts of this build only; ha_add_nodes.sh and ha_watch.sh stay open and are run through these
+     descriptors (C4), so what was checked is what runs */
   string sc = check_script (script_path (), HA_ADD_NODES_SHA256, &script_fd, &why);
-  for (size_t i = 0; sc.empty () && i < 3; i++)
+  if (sc.empty ())
     {
-      sc = check_script (cubrid_dir () + "/share/cms/" + others[i][0], others[i][1], NULL, &why);
+      sc = check_script (watch_path (), HA_WATCH_SHA256, &watch_fd, &why);
+    }
+  if (sc.empty ())
+    {
+      sc = check_script (node_script_path (), HA_NODE_SHA256, NULL, &why);
+    }
+  if (sc.empty ())
+    {
+      sc = check_script (askpass_path (), HA_ASKPASS_SHA256, NULL, &why);
     }
   if (!sc.empty ())
     {
@@ -2644,9 +2981,14 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 	{
 	  saved += a + "\n";
 	}
-      std::ofstream out ((dir + "/args").c_str ());
-      out << saved;
+      if (!write_file (dir + "/args", saved, 0600))
+	{
+	  remove_job_dir (dir);
+	  lock_release_if (uuid, lock_prev);
+	  return give_up ("cannot write " + dir + "/args");
+	}
     }
+  sweep_control_dirs ();
   if (action == "plan" && request["db_accounts"].isArray ())
     {
       /* primary key check with the screen's database logins: results only (no password) go to the job folder */
@@ -2655,6 +2997,11 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
       for (Json::UInt i = 0; i < acc.size (); i++)
 	{
 	  Json::Value &a = acc[i];
+	  if (!a.isObject ())
+	    {
+	      continue;
+	    }
+	  lock_touch (uuid);	/* each check can take half a minute */
 	  string db = req_str (a, "db"), user = req_str (a, "user"), pw;
 	  if (a["password"].isString ())
 	    {
@@ -2680,60 +3027,82 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
   /* C3: one login per node, the nodes side by side */
   login_set ls;
   string code, message;
+  lock_touch (uuid);
   bool in = login_all (dir, all, &ls, &code, &message);
   wipe_nodes (news);
   wipe_nodes (olds);
   wipe_nodes (all);
+  /* everything a start that did not happen leaves behind */
+  auto undo_start = [&] ()
+  {
+    remove_control_dir (ls.tools, ls.ctl_dir);
+    unlink ((dir + "/control_dir").c_str ());
+    unlink ((dir + "/watch_pid").c_str ());
+    if (fresh)
+      {
+	remove_job_dir (dir);
+      }
+    else
+      {
+	remove_run_files (dir, ls.run);
+      }
+    lock_release_if (uuid, lock_prev);
+  };
   if (!in)
     {
       response["node_checks"] = node_checks_json (node_checks_text (ls.nodes));
-      if (fresh)
-	{
-	  remove_job_dir (dir);
-	}
-      else
-	{
-	  remove_run_files (dir, ls.run);
-	}
-      lock_release_if (uuid, lock_prev);
+      undo_start ();
       return give_up_code (code, message);
     }
-  lock_touch (uuid);
+  if (!lock_touch (uuid))
+    {
+      undo_start ();
+      return give_up ("busy: another job took the lock while this one was logging in to the nodes");
+    }
   write_file (dir + "/node_checks", node_checks_text (ls.nodes), 0600);
-  write_file (dir + "/control_dir", ls.ctl_dir + "\n", 0600);
-  /* C4: the script runs as the child of the watcher, which logs out of every node when the script ends */
-  vector<string> argv = { watch_path (), "--ssh-config", ls.cfg, "--cp-dir", ls.ctl_dir, "--", action, "--job-dir", dir,
+  /* C4: the script runs as the child of the watcher, which logs out of every node when the script ends. Both
+     run from the descriptors they were checked through: the watcher is 4, the script it starts is 3. */
+  vector<string> argv = { "/dev/fd/4", "--ssh-config", ls.cfg, "--cp-dir", ls.ctl_dir, "--", action, "--job-dir", dir,
     "--ssh-config", ls.cfg, "--node-script-sha256", HA_NODE_SHA256
   };
   argv.insert (argv.end (), args.begin (), args.end ());
+  pid_t watcher = -1;
+  int exec_error = 0;
   spawn_opts so;
   so.keep_fd = script_fd;
+  so.keep_fd2 = watch_fd;
   so.detach_twice = true;
+  so.detached = &watcher;
+  so.exec_error = &exec_error;
   pid_t pid = spawn (argv, so);
   close_fd (&script_fd);
+  close_fd (&watch_fd);
   int st = 0;
-  bool spawned = pid >= 0 && waitpid (pid, &st, 0) == pid;
-  bool started = false;
+  bool spawned = pid > 0 && child_ended (pid, &st, true) != 0 && watcher > 0 && exec_error == 0;
+  string watcher_start = spawned ? proc_start (watcher) : "";
+  bool started = false, watching = spawned;
   if (spawned)
     {
+      write_file (dir + "/watch_pid", std::to_string ((long) watcher) + " " + watcher_start + "\n", 0600);
       /* answer once the script has written its first state: a status call right after this answer then sees
 	 this job running at its first step (rollback and cleanup: not the earlier job's end state) */
-      for (int i = 0; i < 100 && !started; i++)
+      for (int i = 0; i < 100 && !started && watching; i++)
 	{
 	  std::map<string, string> now = key_values (state_of (dir, "job"));
 	  started = !now["pid"].empty () && now["pid"] != old_pid;
 	  if (!started)
 	    {
 	      usleep (100 * 1000);
+	      watching = !watcher_start.empty () && proc_start (watcher) == watcher_start;
 	    }
 	}
     }
-  if (!spawned)
+  if (!started && !watching)
     {
-      remove_control_dir (ls.tools, ls.ctl_dir);
-      unlink ((dir + "/control_dir").c_str ());
-      lock_release_if (uuid, lock_prev);
-      return fail_resp (response, "cannot start " + watch_path ());
+      /* the watcher could not be started, or it ended before the script wrote a state: nothing runs */
+      undo_start ();
+      return fail_resp (response, spawned ? "the script ended before it wrote its first state"
+			: string ("cannot start ") + watch_path () + (exec_error != 0 ? string (": ") + strerror (exec_error) : string ("")));
     }
   LOG_INFO ("ha_add_nodes: %s job %s started", action.c_str (), uuid.c_str ());
   response["uuid"] = uuid;
@@ -2755,15 +3124,31 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   string dir = jobs_root () + "/" + uuid, jobdata;
   if (!read_file (dir + "/job", &jobdata))
     {
-      /* the script may not have written its first state yet */
-      if (access (dir.c_str (), F_OK) == 0)
+      /* the script may not have written its first state yet: as long as its watcher lives, or (before the
+	 watcher is on record) while the folder is young */
+      struct stat ds;
+      if (stat (dir.c_str (), &ds) == 0)
 	{
+	  std::istringstream ws (state_of (dir, "watch_pid"));
+	  string wpid, wstart;
+	  ws >> wpid >> wstart;
+	  bool alive = wstart.empty () ? time (NULL) - ds.st_mtime < 120 : proc_start ((pid_t) atoi (wpid.c_str ())) == wstart;
 	  response["uuid"] = uuid;
-	  response["job_status"] = "running";
-	  response["phase"] = "start";
 	  response["steps"] = Json::Value (Json::arrayValue);
 	  response["output"] = "";
 	  response["next_offset"] = off_s;
+	  if (!alive)
+	    {
+	      end_old_masters (dir);
+	      response["job_status"] = "failure";
+	      response["phase"] = "done";
+	      response["error"] = "not_started";
+	      response["message"] = "the script did not start, or ended before it wrote its first state";
+	      response["error_action"] = "Start the job again; if it happens again, see the manager's log on this server.";
+	      return build_server_header (response, ERR_NO_ERROR, "none");
+	    }
+	  response["job_status"] = "running";
+	  response["phase"] = "start";
 	  return build_server_header (response, ERR_NO_ERROR, "none");
 	}
       return fail_resp (response, "no such job: " + uuid);
@@ -2853,6 +3238,55 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       lost.append (x);
     }
   response["lost_nodes"] = lost;
+
+  /* a failure in full, as the script recorded it: where, on which node, which command, what came back */
+  if (!job["error"].empty () || !job["fail_step"].empty ())
+    {
+      Json::Value f;
+      f["no"] = atoi (job["fail_no"].c_str ());
+      f["stage"] = job["fail_stage"];
+      f["step"] = job["fail_step"];
+      f["node"] = job["fail_node"];
+      f["command"] = job["fail_command"];
+      f["cause"] = job["error"];
+      f["stderr"] = job["fail_stderr"];
+      f["action"] = job["error_action"].empty () ? action_of (job["error"]) : job["error_action"];
+      response["failure"] = f;
+    }
+  response["undone"] = job["undone"];
+  /* what the job has changed so far, in order (nothing is undone by itself) */
+  Json::Value changes (Json::arrayValue);
+  for (const string &cl : split (state_of (dir, "changes"), '\n'))
+    {
+      vector<string> f = split (cl, '\t');
+      if (f.size () >= 4 && !f[0].empty ())
+	{
+	  Json::Value e;
+	  e["node"] = f[0];
+	  e["stage"] = f[1];
+	  e["step"] = f[2];
+	  e["kind"] = f[3];
+	  e["path"] = f.size () > 4 ? f[4] : "";
+	  e["detail"] = f.size () > 5 ? f[5] : "";
+	  changes.append (e);
+	}
+    }
+  response["changes"] = changes;
+  /* what may still run on a node the job lost touch with */
+  Json::Value maybe (Json::arrayValue);
+  for (const string &ml : split (state_of (dir, "maybe_running"), '\n'))
+    {
+      vector<string> f = split (ml, '\t');
+      if (f.size () >= 2 && !f[0].empty ())
+	{
+	  Json::Value e;
+	  e["node"] = f[0];
+	  e["what"] = f[1];
+	  e["detail"] = f.size () > 2 ? f[2] : "";
+	  maybe.append (e);
+	}
+    }
+  response["remote_maybe_running"] = maybe;
 
   Json::Value steps (Json::arrayValue);
   std::istringstream ss (state_of (dir, "steps"));
