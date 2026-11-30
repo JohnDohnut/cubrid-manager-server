@@ -285,7 +285,7 @@ kill_tree() {   # kill_tree <pid> : the process and its children (a pipeline sta
 # Flags for the caller: TIMED_OUT / CANCEL_KILLED (from run_bg), NO_RESULT (no @@END line), CONN_LOST (the host's
 # connection is gone), MAY_HAVE_RUN (no result although the command may have started).
 on_node() {
-  local host=$1 limit=$2 intr=$3 call feeder="" fifo=""
+  local host=$1 limit=$2 intr=$3 call feeder="" fifo="" not_sent=""
   shift 3
   LAST_ACTION="$host $1" LAST_ARGS="${*:2}"
   log "$host: $*"
@@ -303,22 +303,31 @@ on_node() {
   if [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then
     RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L"
   elif [ -z "${N_CUBRID[$host]:-}" ] && ! discover_cubrid "$host"; then
-    RC=255; TIMED_OUT=0; CANCEL_KILLED=0
+    RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="cannot find CUBRID there: $OUT"
   elif ! ssh_alive "$host"; then
-    OUT="the connection to $host is gone"; RC=255; TIMED_OUT=0; CANCEL_KILLED=0
+    RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the connection to $host is gone"
   else
     RUN_IN=$in run_bg "$limit" "$intr" ssh -F "$SSH_CONFIG" -T "$host" "${N_CUBRID[$host]}/share/cms/ha_node.sh"
   fi
   if [ -n "$feeder" ]; then kill_tree "$feeder"; wait "$feeder" 2>/dev/null; fi
   rm -f "$call" "$fifo"
   FEED_DATA="" FEED_FROM=0
+  if [ -n "$not_sent" ]; then
+    # nothing was sent: the command did not start there
+    NO_RESULT=1 MAY_HAVE_RUN=0
+    ssh_alive "$host" || CONN_LOST=1
+    OUT="$not_sent (the command was not started)"
+    printf '  %s\n' "$OUT" >> "$LOG"
+    return 255
+  fi
   local full=$OUT body
   body=$(printf '%s\n' "$full" | awk '/^@@BEGIN$/ { on=1; next } /^@@END / { on=0; next } on')
   printf '%s\n' "$full" | sed 's/^/  /' >> "$LOG"
   if [ "$TIMED_OUT" = 1 ] || [ "$CANCEL_KILLED" = 1 ]; then OUT=$body; return $RC; fi
   if ! printf '%s\n' "$full" | grep -q '^@@END '; then
     NO_RESULT=1
-    OUT=$(printf '%s\n' "$full" | grep -v '^[[:space:]]*$' | tail -1)
+    # the last meaningful line (not the markers of the node script)
+    OUT=$(printf '%s\n' "$full" | grep -v '^[[:space:]]*$' | grep -v '^@@' | tail -1)
     [ -n "$OUT" ] || OUT="no result from $host"
     if [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then MAY_HAVE_RUN=1
     elif ! ssh_alive "$host"; then

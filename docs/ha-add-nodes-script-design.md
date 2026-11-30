@@ -514,6 +514,8 @@ CMS에 HA 단계를 두지 않는 구조로 의존성을 대부분 없앰. 남�
 - 윈도우는 대상이 아님.
 - 대상 OS는 제조사 지원이 끝나지 않은 리눅스뿐임(CentOS 7 같은 지원 종료 OS는 고려하지 않음). 정확한 목록은 실측 문서 맨 위를 따름. 가장 낮은 OpenSSH는 RHEL 8 계열 8.0임.
 - 헬퍼에 넣는 OpenSSL은 FIPS 인증 모듈이 아님(부록 3의 OpenSSH 방식이면 OS 모듈을 쓰므로 없어짐).
+- (v5) L의 `ha_node.sh`는 CMS가 C4 전에 해시·권한을 확인하지만, 스크립트가 경로로 실행함(fd로 실행하는 것은 `ha_add_nodes.sh`·`ha_watch.sh`뿐). 확인과 실행 사이의 틈은 권한 확인으로 줄일 뿐임.
+- (v5 POC) 실패·취소 때 자동으로 되돌리지 않음(3.9).
 
 ## 부록. 근거
 
@@ -641,22 +643,24 @@ askpass까지 비밀번호를 넘기는 방법
 - L 자신의 노드 동작도 같은 `ha_node.sh`를 바로 부름(로컬·원격 같은 코드는 그대로 유지)
 - 지금 `ha_add_nodes.sh` 안의 "노드 동작" 부분(`node_*` 함수)을 그대로 떼어 냄. `ha_add_nodes.sh`는 흐름만 남음
 
-하위 명령(지금 노드 동작에서 옮김)
+하위 명령(구현 기준. 모든 호출은 표준 입력으로 `--job <uuid> <하위 명령> <인자…>`)
 
 | 단계 | 하위 명령 |
 |---|---|
-| 모든 호출 전(S2) | `version`(스크립트 버전 + CUBRID 전체 버전 + 자기 sha256), `info`(호스트 이름, 로그인 셸, `$CUBRID`, `$CUBRID_DATABASES`, HA 설정, 떠 있는 서버, databases.txt) |
-| S2·S3 확인 | `resolve <이름>...`, `free <경로>`, `writable <경로>...`, `mode <DB>...`, `exists <경로>...` |
-| S10 받기 | `mkdir <경로>`, `recv <경로> <크기> <sha256> [--append]`, `recv --size <경로>` |
-| S11 설정 | `conf_edit <파일> <표시> <절> <키> <값>...`, `dbtxt_put …`, `mkdir` |
-| S12 보관 | `keep_old <표시> <DB> <볼륨> <로그> <복제 로그 위치>` |
-| S13 복원 | `restore <DB> <백업 폴더> <로그 경로> <마스터> <원본 상태>` |
-| S14 첫 복사 | `first_copylog <DB> <마스터> <폴더>` |
-| S15·S16 HA 시작 | `server_stop`, `master_down`, `ha_start`, `server_start`, `hb_status`, `repl start <노드>` |
-| S17·S18 기존 노드 | `conf_edit`, `dbtxt_add_hosts`, `reload`, `repl start|stop <노드>`, `exists` |
-| S19·S20 확인 | `mode`, `hb_status` |
-| S21 정리 | `remove <경로>`, `rmdir_empty <경로>`, `drop_backups <표시> <경로>...` |
-| 되돌리기 | `undo_file`, `move_back`, `clear`, `remove`, `rmdir_empty`, `server_ensure`, `server_stop`, `ha_stop`, `master_start`, `reload`, `repl stop` |
+| S2 | `info`, `resolve <이름>...`, `mode <DB>...`, `server_pids <DB>...`(노드 스크립트를 부르기 전에 `sh -s`로 해시·버전·권한을 먼저 읽음, 3.8.3) |
+| S3 | `free <경로>`, `writable <경로>...`, `exists <경로>...`, `mkdir <받는 폴더/uuid.preflight>`, `recv`, `remove`, `rmdir_empty` |
+| S9(L) | `backup <DB> <백업 폴더/uuid/DB>` |
+| S10 | `mkdir <받는 폴더/uuid/DB>`, `recv <파일> <크기> <sha256> [--append]`, `recv_size <파일>` |
+| S11 | `conf_edit <cubrid.conf 또는 cubrid_ha.conf> <uuid.번호> <절> <키> <값>...`, `dbtxt_put <uuid.번호> <DB> <볼륨> <호스트들> <로그> [file:<lob>]`, `exists`, `mkdir <복제 로그 위치>` |
+| S12 | `keep_old <DB> <HA 노드>...`(볼륨·로그 폴더와 복제 로그 위치는 노드가 databases.txt·cubrid_ha.conf에서 계산) |
+| S13 | `restore <DB> <받은 백업 폴더> <마스터> <master/slave/replica>`(로그 경로는 노드가 계산) |
+| S14 | `first_copylog <DB> <마스터>`(폴더 `<복제 로그 위치>/<DB>_<마스터>`는 노드가 계산) |
+| S15·S16 | `server_stop`, `master_down`, `exists`, `ha_start`, `server_start`, `hb_status`, `repl start <노드>` |
+| S17·S18 | `conf_edit`, `dbtxt_add_hosts <uuid.번호> <호스트,...> <DB>...`, `reload`, `hb_status`, `exists`, `repl start <노드>` |
+| S19·S20 | `mode`, `hb_status` |
+| S21 | `remove`, `rmdir_empty` |
+| 되돌리기(POC에서는 기본으로 쓰지 않음) | `undo_file`, `move_back`, `clear`, `remove`, `rmdir_empty`, `server_ensure`, `server_stop_ensure`, `ha_stop`, `master_start`, `reload_ensure`, `repl_stop_ensure`, `busy <동작> <인자>` |
+| 언제나 | `version` |
 
 - 지금의 범용 `cubrid <인자...>` 통로는 없앰(L의 backupdb만 씀 → L 쪽 `backup <DB> <폴더>` 하위 명령으로). 원격에서 아무 명령이나 돌릴 길을 남기지 않기 위함임
 - 경로 인자는 지금처럼 `valid_path`로 검사하고, 지우는 하위 명령(`remove`, `clear`)은 작업 표시(`.ha_add_nodes_`·작업 uuid)가 들어간 경로나 작업이 기록한 경로만 받음
@@ -677,7 +681,7 @@ askpass까지 비밀번호를 넘기는 방법
 보안상 나아지는 점
 
 - 원격에 코드를 쓰고 실행하는 일이 없음(임시 파일 생성·실행 없음)
-- 실행되는 것이 패키지가 설치한 고정 경로 파일이라, 고객이 sshd `ForceCommand`나 `authorized_keys`의 `command=`, sudo 규칙 같은 허용 목록에 넣을 수 있음
+- 실행되는 것이 패키지가 설치한 고정 경로 파일이라, 고객이 sshd `ForceCommand`나 `authorized_keys`의 `command=` 같은 허용 목록에 넣을 수 있음. 이때 막히는 것은 임의 명령 실행과 임의 파일 쓰기이고, 폴더 지우기·옮기기는 다 막지 못함(설정 파일로 DB 경로를 바꾼 뒤 그 경로를 지우게 할 수 있음). S2의 `true`·`sh -s` 확인 명령도 허용 목록에 있어야 함
 - 받은 코드를 쓴 뒤 실행하기 전에 바꿔치기될 틈(임시 파일)이 없음. 남는 틈은 설치 파일 자체이고 3.6이 권한·해시로 줄임
 
 패키징·설치 변경
@@ -969,3 +973,17 @@ S2 노드 확인 순서(127 겹침 해소)
 - 2.1의 "되돌리기에서 그 노드에 다시 접속(헬퍼가 새 세션)"은 v5에서 성립하지 않음: 끊긴 노드는 그 실행에서 다시 접속하지 않고 `unrestored`로 남김. 사용자가 비밀번호를 다시 넣어 `rollback`(화면 기본 흐름)
 - S13·S14(또는 다른 오래 걸리는 명령) 중 `connection_lost`는 `rollback_blocked`(원격 restoreslave가 계속 돌 수 있음. v4에서 이미 같게 고침)
 - 2.15에 `ssh_failed`, `account_no_shell` 추가
+
+### 3.9 POC: 실패·취소 때 멈춤과 보고
+
+POC 범위에서는 되돌리기·부분 실패 처리를 빼고, 무슨 오류인지 분명히 보이는 데 집중함. 되돌리기 코드는 남아 있고 `--auto-rollback`일 때만 돎(POC에서는 시험·보장하지 않음).
+
+- 실패하면 그 자리에서 멈춤(`job_status`=`fail`, `undone`=`no`). 취소는 지금 단계가 끝나면 멈춤(`cancelled`, 되돌리지 않음)
+- 작업 파일·상태에 남기는 것
+  - `failure{no, stage, step, node, command, cause, stderr, action}`: 단계 번호·S 번호·단계 id, 노드, 실행한 노드 동작과 인자, 원인 코드(`error`), 출력 마지막 줄, 할 일 한 줄(`error_action`)
+  - `changes[]{node, stage, step, kind, path, detail}`: 지금까지 바꾼 것(undo 기록을 사람이 읽게 바꾼 것, 바꾼 순서대로. kind=file/folder/process). 멈춘 단계의 항목에는 "(may not have happened …)"를 붙임. S11이 미리 적는 cub_master·다른 DB 되돌리기 줄은 S15가 시작한 뒤에만 넣음
+  - `remote_maybe_running[]{node, what, detail}`: 결과 없이 끊긴 오래 걸리는 명령(restore, first_copylog, backup, HA·서버 시작·정지 등). 연결이 이미 끊겨 보내지 못한 명령은 넣지 않음("the command was not started")
+  - `lost_nodes[]`: 연결이 끊긴 노드
+- 잠금: 실패·취소로 멈춘 작업도 잠금을 풂. 바뀐 노드는 다음 `plan`의 S2(`new_node_in_ha`, `stale_copy_folder` 등)가 거절함
+- S2 사전 탐지(옛 반영 행): 기존 노드(L 포함)에 `<복제 로그 위치>/<DB>_<새 슬레이브 이름>` 폴더가 있으면 `stale_copy_folder`로 거절(그 이름의 옛 노드가 남긴 반영 위치가 DB에 남아 있을 수 있음)
+- 실측(fn3 2노드, CMS 경유): 케이스 1~4 성공, 틀린 비밀번호(`auth_failed`), 포트 닫힘(`port_refused`), 받는 폴더 공간 부족(`no_room`), 복원 실패(`command_failed`, 바꾼 것 16줄), S13 중 연결 끊김(`connection_lost`, 아직 돌 수 있음 1건), S10 중 취소(`cancelled`)
