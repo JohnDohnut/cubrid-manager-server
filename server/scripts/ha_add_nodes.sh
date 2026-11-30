@@ -532,7 +532,8 @@ st_precheck() {
   # backup room here: the size of the databases' volumes
   local need=0 free sz
   for db in "${D[@]}"; do sz=$(du -sk "${DB_VOL[$db]}" 2>/dev/null | awk '{ print $1 * 1024 }'); need=$(( need + ${sz:-0} )); done
-  free=$(node_free_bytes "$BK_PATH")
+  on_node "$L" 60 0 free "$BK_PATH"
+  free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
   JOB[backup_bytes]=$need
   [ "${free:-0}" -gt "$need" ] || { fail precheck_failed "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
   for i in "${!EX_HOST[@]}"; do NODE_LOCAL[${EX_HOST[$i]}]=0; done
