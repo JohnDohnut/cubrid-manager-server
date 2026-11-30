@@ -1361,6 +1361,7 @@ namespace
       { "script_unsafe", "Fix the owner or the permission on this server as the message says." },
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
       { "ssh_failed", "See the message and the node's sshd log." },
+      { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
     };
     for (auto &row : table)
       {
@@ -1471,9 +1472,26 @@ namespace
       {
 	return false;
       }
+    /* errno tells the caller why: a short write without an error is a full disk */
+    errno = 0;
     bool ok = write (fd, data.data (), data.size ()) == (ssize_t) data.size ();
-    close (fd);
-    return ok && rename (tmp.c_str (), path.c_str ()) == 0;
+    int e = ok ? 0 : (errno != 0 ? errno : ENOSPC);
+    if (close (fd) != 0 && ok)
+      {
+	ok = false;
+	e = errno;
+      }
+    if (ok && rename (tmp.c_str (), path.c_str ()) != 0)
+      {
+	ok = false;
+	e = errno;
+      }
+    if (!ok)
+      {
+	unlink (tmp.c_str ());
+	errno = e;
+      }
+    return ok;
   }
 
   struct host_key
@@ -2653,7 +2671,8 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
     }
   else if (!mkdir_p (jobs_root ()) || mkdir (dir.c_str (), 0700) != 0 || !write_file (cfg, common_ssh_config (), 0600))
     {
-      set_error (&r, "ssh_failed", "cannot create " + dir);
+      r.code = "job_dir_unwritable";
+      r.message = "cannot create " + dir + ": " + strerror (errno);
     }
   vector<string> allowed;
   if (r.code == "ok" && !allowed_hostkey_algs (t, cfg, &allowed, &why))
@@ -2966,17 +2985,37 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 	}
     }
 
+  /* C2 could not use the job folder: the cause and what to do go to the screen like a failed step's */
+  auto give_up_job_dir = [&] (const string &what, int os_error)
+  {
+    Json::Value f;
+    f["no"] = 0;
+    f["stage"] = "C2";
+    f["step"] = "cms_jobdir";
+    f["node"] = "";
+    f["command"] = what;
+    f["cause"] = "job_dir_unwritable";
+    f["stderr"] = os_error != 0 ? strerror (os_error) : "";
+    f["action"] = action_of ("job_dir_unwritable");
+    response["failure"] = f;
+    return give_up_code ("job_dir_unwritable", what + (os_error != 0 ? string (": ") + strerror (os_error) : string ("")));
+  };
   int lr = lock_reserve (uuid, &why, &lock_prev);
-  if (lr != 0)
+  if (lr > 0)
     {
-      return give_up (lr > 0 ? "busy: " + why : why);
+      return give_up ("busy: " + why);
+    }
+  if (lr < 0)
+    {
+      return give_up_job_dir (why, 0);	/* the lock file of the job folder: why already says which and how */
     }
   if (action == "plan" || action == "run")
     {
       if (mkdir (dir.c_str (), 0700) != 0)
 	{
+	  int e = errno;
 	  lock_release_if (uuid, lock_prev);
-	  return give_up ("cannot create " + dir);
+	  return give_up_job_dir ("cannot create " + dir, e);
 	}
       string saved;
       for (const string &a : args)
@@ -2985,9 +3024,10 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 	}
       if (!write_file (dir + "/args", saved, 0600))
 	{
+	  int e = errno;
 	  remove_job_dir (dir);
 	  lock_release_if (uuid, lock_prev);
-	  return give_up ("cannot write " + dir + "/args");
+	  return give_up_job_dir ("cannot write " + dir + "/args", e);
 	}
     }
   sweep_control_dirs ();
