@@ -2475,9 +2475,10 @@ if [ -n "$c" ] && [ -f "$f" ]; then
   on=$(getent passwd "$o" | cut -d: -f1)
   g=$(getent passwd "$o" | cut -d: -f4)
   echo "OWNER_GID=$g"
-  if all=$(getent passwd) && [ -n "$on" ]; then
+  gm=$(getent group "$g"); grc=$?
+  if all=$(getent passwd) && [ -n "$on" ] && { [ $grc -eq 0 ] || [ $grc -eq 2 ]; }; then
     echo "GROUP_KNOWN=yes"
-    echo "GROUP_OTHERS=$( { getent group "$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "$on"; printf '%s\n' "$all" | awk -F: -v g="$g" -v o="$o" '$4 == g && $3 != o { print $1 }'; } | sed '/^$/d' | sort -u | tr '\n' ' ')"
+    echo "GROUP_OTHERS=$( { printf '%s\n' "$gm" | cut -d: -f4 | tr ',' '\n' | grep -vx "$on"; printf '%s\n' "$all" | awk -F: -v g="$g" -v o="$o" '$4 == g && $3 != o { print $1 }'; } | sed '/^$/d' | sort -u | tr '\n' ' ')"
   else
     echo "GROUP_KNOWN=no"
   fi
@@ -2519,7 +2520,8 @@ echo "CHECK_DONE=yes"
 	     * PERM=<uid> <gid> <octal mode> <path>: the same rule as for this server's scripts (unsafe_reason):
 	     * the node's account or root, no write for others, group write only for the primary group of the
 	     * script's owner when that group has no other user (OWNER_GID, GROUP_OTHERS; GROUP_KNOWN=no: the node
-	     * could not list its accounts, so nothing is assumed). The lines cover the folders above the real
+	     * could not list its accounts or read the group, so nothing is assumed; getent's status 2 only says
+	     * that the group has no entry, i.e. no listed member). The lines cover the folders above the real
 	     * file and above the path as it is written (where a link sits).
 	     */
 	    std::istringstream ps (l.substr (5));
@@ -2545,7 +2547,7 @@ echo "CHECK_DONE=yes"
 	    else if ((m & 020) != 0 && (*kv)["GROUP_KNOWN"] != "yes")
 	      {
 		bad_perm = path + " is writable by its group (mode " + mode + "), and whether the group has other users cannot be"
-			   " checked (getent passwd failed on the node); run on the node: chmod g-w " + path;
+			   " checked (getent failed on the node); run on the node: chmod g-w " + path;
 	      }
 	    else if ((m & 020) != 0 && !others.empty ())
 	      {
