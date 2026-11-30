@@ -203,7 +203,24 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_os_release.cpp
   ${CMS_SRC_DIR}/cm_log_name.cpp
   ${CMS_SRC_DIR}/cm_task_file.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
   )
+
+# The HA node-adding scripts. The manager runs them from their installed place only, and only when they are
+# the files of this build: their sha256 is built into cub_manager (cm_ha_script_hash.h).
+set(CMS_HA_SCRIPT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/scripts CACHE PATH "Folder of the HA node-adding scripts")
+set(CMS_HA_SCRIPTS ha_add_nodes.sh ha_node.sh ha_askpass.sh ha_watch.sh)
+set(CMS_HA_SCRIPT_FILES "")
+foreach(script ${CMS_HA_SCRIPTS})
+  list(APPEND CMS_HA_SCRIPT_FILES ${CMS_HA_SCRIPT_DIR}/${script})
+endforeach()
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
+  COMMAND ${CMAKE_COMMAND} -DSCRIPT_DIR=${CMS_HA_SCRIPT_DIR} "-DSCRIPTS=${CMS_HA_SCRIPTS}"
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ha_script_hash.cmake
+  DEPENDS ${CMS_HA_SCRIPT_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ha_script_hash.cmake
+  VERBATIM)
 
 add_executable(cm_admin ${CM_ADMIN_SOURCES})
 target_compile_definitions(cm_admin PRIVATE
@@ -243,13 +260,27 @@ endif()
 if(CMS_STANDALONE)
   set(CMS_BINDIR bin)
   set(CMS_CONFDIR conf)
+  set(CMS_SHAREDIR share)
 else()
   set(CMS_BINDIR ${CUBRID_BINDIR})
   set(CMS_CONFDIR ${CUBRID_CONFDIR})
+  set(CMS_SHAREDIR ${CUBRID_DATADIR})
 endif()
 
 install(TARGETS cm_admin cub_manager
   RUNTIME DESTINATION ${CMS_BINDIR} COMPONENT Manager)
+
+# The HA node-adding scripts: ha_add_nodes.sh runs on the server the manager is on, ha_node.sh on every node
+# (so every node needs this package), ha_askpass.sh hands the ssh client a node's password once, and
+# ha_watch.sh logs out of the nodes when ha_add_nodes.sh ends.
+# Their folder and the files are writable by the owner only (755): the manager refuses scripts that others can change.
+install(DIRECTORY DESTINATION ${CMS_SHAREDIR}/cms
+  DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+  COMPONENT Manager)
+foreach(script ${CMS_HA_SCRIPTS})
+  install(PROGRAMS ${CMS_HA_SCRIPT_DIR}/${script}
+    DESTINATION ${CMS_SHAREDIR}/cms COMPONENT Manager)
+endforeach()
 
 file(GLOB CMS_CONF_FILES ${CMAKE_CURRENT_SOURCE_DIR}/cmserver/conf/*.conf
                          ${CMAKE_CURRENT_SOURCE_DIR}/cmserver/conf/*.pass)
