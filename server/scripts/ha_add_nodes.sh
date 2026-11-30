@@ -199,7 +199,7 @@ lock_block_fn() { case $LOCKED in "running $UUID "*) printf 'blocked %s\n' "$UUI
 # ------------------------------------------------ agent and remote execution
 
 declare -A NODE_LOCAL=() NODE_INFO=() N_CUBRID=()
-OUT="" RC=0 LAST_ACTION="" LAST_ARGS="" TIMED_OUT=0 CANCEL_KILLED=0 NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNDO_FAILED=0
+OUT="" RC=0 ANSWERED_N=0 LAST_NOT_SENT=0 LAST_ACTION="" LAST_ARGS="" TIMED_OUT=0 CANCEL_KILLED=0 NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNDO_FAILED=0
 # Each command runs in the background so a cancel is noticed at once. interruptible: on cancel the client is
 # stopped (the agent then drops the transfer); otherwise the command is waited for, up to its limit.
 proc_alive() { local st; st=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; st=${st##*) }; [ "${st%% *}" != Z ]; }
@@ -285,7 +285,9 @@ kill_tree() {   # kill_tree <pid> : the process and its children (a pipeline sta
 # Flags for the caller: TIMED_OUT / CANCEL_KILLED (from run_bg), NO_RESULT (no @@END line), CONN_LOST (the host's
 # connection is gone), MAY_HAVE_RUN (no result although the command may have started).
 on_node() {
-  local host=$1 limit=$2 intr=$3 call feeder="" fifo="" not_sent=""
+  local host=$1 limit=$2 intr=$3 call feeder="" fifo="" not_sent="" undo_n
+  undo_n=$(grep -c '^U' "$UNDO" 2>/dev/null); undo_n=${undo_n:-0}
+  LAST_NOT_SENT=0
   shift 3
   LAST_ACTION="$host $1" LAST_ARGS="${*:2}"
   log "$host: $*"
@@ -300,7 +302,9 @@ on_node() {
     feeder=$!
     in=$fifo
   fi
-  if [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then
+  if [ "$UNDO_FAILED" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; then
+    RC=1; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the undo log cannot be written, so nothing more is changed (the list of changes may be incomplete)"
+  elif [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then
     RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L"
   elif [ -z "${N_CUBRID[$host]:-}" ] && ! discover_cubrid "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="cannot find CUBRID there: $OUT"
@@ -314,8 +318,8 @@ on_node() {
   FEED_DATA="" FEED_FROM=0
   if [ -n "$not_sent" ]; then
     # nothing was sent: the command did not start there
-    NO_RESULT=1 MAY_HAVE_RUN=0
-    ssh_alive "$host" || CONN_LOST=1
+    NO_RESULT=1 MAY_HAVE_RUN=0 LAST_NOT_SENT=1
+    [ "${NODE_LOCAL[$host]:-0}" = 1 ] || ssh_alive "$host" || CONN_LOST=1
     OUT="$not_sent (the command was not started)"
     printf '  %s\n' "$OUT" >> "$LOG"
     return 255
@@ -341,6 +345,8 @@ on_node() {
     return "$RC"
   fi
   OUT=$body
+  # an answer came: every change recorded before this call is known to have been done or tried
+  ANSWERED_N=$undo_n
   RC=$(printf '%s\n' "$full" | sed -n 's/^@@END \([0-9]*\).*/\1/p' | tail -1)
   return "${RC:-1}"
 }
@@ -579,6 +585,32 @@ node_path() {   # node_path <host> <path>
 rbk_root() { local b=${RBK_PATH:-${N_CUBDB[$1]}}; b=${b%/}; [[ $b == */ha_add_nodes_backup ]] || b+=/ha_add_nodes_backup; printf '%s' "$b"; }
 all_names() { printf '%s ' "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; }
 
+# earlier_busy <host>: a command that an earlier job stopped without an answer (its lost_actions) still runs there
+# (for example a backupdb after a time limit): refused, so two of them do not run at once
+earlier_busy() {
+  local h=$1 d st la e eh act rest av=() list=()
+  for d in "${JOB_DIR%/*}"/*/; do
+    d=${d%/}
+    [ "$d" = "$JOB_DIR" ] && continue
+    [ -f "$d/job" ] || continue
+    la=$(sed -n 's/^lost_actions=//p' "$d/job"); [ -n "$la" ] || continue
+    st=$(sed -n 's/^status=//p' "$d/job")
+    case $st in success|rolled_back) continue ;; esac
+    IFS=';' read -ra list <<< "$la"
+    for e in "${list[@]}"; do
+      read -r eh act rest <<< "$e"
+      [ "$eh" = "$h" ] || continue
+      read -ra av <<< "$rest"
+      on_node "$h" 60 0 busy "$act" "${av[@]}"
+      if [ "$RC" -ne 0 ] && [ "$NO_RESULT" = 0 ]; then
+        fail earlier_command_running "$h: $act from the stopped job ${d##*/} still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)"
+        return 1
+      fi
+    done
+  done
+  return 0
+}
+
 # stale_copies <existing host>: a log copy folder <db>_<new slave> left by an earlier node of that name. Its applied
 # position stays in the database (db_ha_apply_info) and the new slave would be read from that old position.
 stale_copies() {
@@ -616,8 +648,10 @@ f='$f'
 r=\$(readlink -f "\$f")
 echo "SCRIPT_VERSION=\$(sed -n 's/^SCRIPT_VERSION=//p' "\$r" | head -1)"
 echo "SELF_SHA256=\$(sha256sum "\$r" | cut -d' ' -f1)"
+echo "CUBRID_VERSION=\$(LD_LIBRARY_PATH='${N_CUBRID[$h]}/lib' '${N_CUBRID[$h]}/bin/cubrid_rel' 2>/dev/null </dev/null | grep -m1 CUBRID | sed -n 's/.*(\([0-9][0-9.]*\)[-)].*/\1/p')"
 echo "ME_UID=\$(id -u)"
 o=\$(stat -c %u "\$r"); on=\$(getent passwd "\$o" | cut -d: -f1); g=\$(getent passwd "\$o" | cut -d: -f4)
+[ -n "\$on" ] && [ -n "\$g" ] && getent group "\$g" >/dev/null || echo "GETENT_FAILED=1"
 echo "OWNER_GID=\$g"
 echo "GROUP_OTHERS=\$( { getent group "\$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "\$on"; getent passwd | awk -F: -v g="\$g" -v o="\$o" '\$4 == g && \$3 != o { print \$1 }'; } | sed '/^\$/d' | sort -u | tr '\n' ' ')"
 for p0 in "\$r" "\$f"; do
@@ -633,16 +667,19 @@ READ
   sv=$(kv "$v" SCRIPT_VERSION); sh=$(kv "$v" SELF_SHA256)
   sv_l=$(sed -n 's/^SCRIPT_VERSION=//p' "$NODE_SCRIPT_L" | head -1)
   [ -n "$sh" ] || { fail ssh_failed "$h: cannot read the node script ($(one_line "$v" | tail -c 200))"; return 1; }
-  if [ -n "$NODE_SHA" ] && [ "$sh" != "$NODE_SHA" ]; then
-    if [ "$sv" != "$sv_l" ]; then fail node_script_version_mismatch "$h: its node script is version $sv, this server's $sv_l"
-    else fail node_script_tampered "$h: its node script differs from the package's (sha256 $sh)"
-    fi
+  # the CUBRID build first (a different build has a different node script); then the hash alone decides
+  local cv
+  cv=$(kv "$v" CUBRID_VERSION)
+  if [ -n "$cv" ] && [ "$cv" != "$VERSION" ]; then fail version_mismatch "$h: CUBRID $cv, this server $VERSION"; return 1; fi
+  if [ "$sh" != "$NODE_SHA" ]; then
+    fail node_script_tampered "$h: its node script differs from this server's (sha256 $sh, node script version $sv there, $sv_l here)"
     return 1
   fi
   # owned by the account or root; no other write; group write only when the group is the script owner's primary
   # group with nobody else in it (getent sees the local accounts and what the name service lists)
   local uid gid mode path bad="" muid og others
   muid=$(kv "$v" ME_UID); og=$(kv "$v" OWNER_GID); others=$(kv "$v" GROUP_OTHERS)
+  [ "$(kv "$v" GETENT_FAILED)" = 1 ] && bad+="the owner or group of the node script cannot be looked up there (getent); "
   while read -r _ uid gid mode path; do
     [ -n "$path" ] || continue
     if [ "$uid" != "$muid" ] && [ "$uid" != 0 ]; then bad+="$path is owned by uid $uid; "; continue; fi
@@ -657,7 +694,7 @@ READ
 
 st_node_check() {   # st_node_check <host> <existing|new> <role>
   local h=$1 kind=$2 role=$3 db
-  if [ "${NODE_LOCAL[$h]:-0}" != 1 ]; then node_login_check "$h" || return 1; fi
+  if [ "${NODE_LOCAL[$h]:-0}" != 1 ]; then node_login_check "$h" || return 1; earlier_busy "$h" || return 1; fi
   if ! on_node "$h" 60 0 info; then
     local code
     code=$(sed -n 's/^cm_ssh: \([a-z_]*\):.*/\1/p' <<< "$OUT")
@@ -768,7 +805,9 @@ action_for() {
     no_answer) echo "Check the network and the node" ;;
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
-    stale_copy_folder) echo "An earlier node with this name left replication data: remove the folder and its applied position (see the manual), or use another node name" ;;
+    stale_copy_folder) echo "An earlier node with this name left replication data: remove the folder and its applied position in the database (see the manual), or use another node name. Removing the folder alone can leave the old applied position in the database" ;;
+    earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
+    no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     undo_write_failed) echo "Make room for the job folder on this server" ;;
     *) echo "See the message" ;;
@@ -786,6 +825,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
                    # the folders the restore writes to and the replication log folder
   local h=$1 db need=0 p r bad=0 path anc st
   if [ "$h" = "$L" ]; then
+    earlier_busy "$L" || return 1
     stale_copies "$L" || return 1
     on_node "$L" 30 0 writable "$BK_PATH"
     if [[ $OUT != OK* ]]; then
@@ -1018,11 +1058,16 @@ st_keep_old() {   # <no> <host> <db>
   local no=$1 h=$2 db=$3 l kind p
   local peers=() x
   for x in $(list_hosts "$(final_node_list)"); do [ "$x" = "$h" ] || peers+=("$x"); done
+  # what keep_old may move aside is recorded first (moving back is a no-op when nothing was moved)
+  local cands=("${NV[$h/$db]}") c
+  [ "${NLG[$h/$db]}" = "${NV[$h/$db]}" ] || cands+=("${NLG[$h/$db]}")
+  for x in "${peers[@]}"; do cands+=("${N_HOME[$h]}/${db}_$x"); done
+  for c in "${cands[@]}"; do undo_add "$no" "$h" move_back "$c" "$c.ha_add_nodes_$TAG"; done
   on_node "$h" 600 0 keep_old "$db" "${peers[@]}"
   local rc=$RC
   while read -r kind p; do
     case $kind in
-      MOVED) undo_add "$no" "$h" move_back "$p" "$p.ha_add_nodes_$TAG"; JOB[kept]+=" $h:$p.ha_add_nodes_$TAG" ;;
+      MOVED) JOB[kept]+=" $h:$p.ha_add_nodes_$TAG" ;;
       # empty until the restore; the restore's own undo clears what it wrote first (it comes later in the log)
       PARENT) undo_add "$no" "$h" rmdir_empty "$p" ;;
       CREATED) undo_add "$no" "$h" rmdir_empty "$p"; CLEAR_AT_RESTORE[$h/$db]+="created $p"$'\n' ;;
@@ -1318,7 +1363,7 @@ write_changes() {   # write_changes <failed step no>
       undo_file) kk=file pp=${a[0]} dd="changed or created (the content before, if any: ${a[0]}.bak.${a[1]})" ;;
       remove) kk=folder pp=${a[0]} dd="created by this job (backup, received files or a log copy)" ;;
       rmdir_empty) kk=folder pp=${a[0]} dd="created by this job if it was missing" ;;
-      move_back) kk=folder pp=${a[0]} dd="the content before was moved to ${a[1]}" ;;
+      move_back) kk=folder pp=${a[0]} dd="the content before, if there was any, was moved to ${a[1]}" ;;
       clear) kk=folder pp=${a[1]} dd="database files restored here" ;;
       server_start) kk=process pp="${a[*]}" dd="database server stopped (it ran before)" ;;
       server_stop) kk=process pp="${a[*]}" dd="database server started" ;;
@@ -1329,34 +1374,49 @@ write_changes() {   # write_changes <failed step no>
       *) kk=other pp="${a[*]}" dd=$kind ;;
     esac
     # S11 records how to bring back cub_master and the other databases ahead of time (they stop at S15)
+    local eff=$step
     if [ "${S_ID[$((step - 1))]:-}" = new_config ] && { [ "$kind" = master_start ] || [ "$kind" = server_start ]; }; then
       local j started=0
       for j in "${!S_ID[@]}"; do
-        [ "${S_ID[$j]}" = new_ha_start ] && [ "${S_NODE[$j]}" = "$h" ] && [ "${S_STATE[$j]}" != pending ] && started=1
+        if [ "${S_ID[$j]}" = new_ha_start ] && [ "${S_NODE[$j]}" = "$h" ] && [ "${S_STATE[$j]}" != pending ]; then started=1; eff=$((j + 1)); fi
       done
       [ $started = 1 ] || continue
     fi
-    [ "$step" = "$1" ] && dd+=" (may not have happened: the job stopped in this step)"
+    if [ "$eff" = "$1" ]; then
+      if [ "$n" -gt "$ANSWERED_N" ] && [ "$LAST_NOT_SENT" = 1 ]; then dd+=" (not started: the command was not sent)"
+      elif [ "$n" -gt "$ANSWERED_N" ]; then dd+=" (may not have happened: no answer came back)"
+      else dd+=" (may be incomplete: the job stopped in this step)"
+      fi
+    fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$h" "${S_STAGE[$((step - 1))]:-}" "${S_ID[$((step - 1))]:-}" "$kk" "$pp" "$(one_line "$dd")" >> "$tmp"
   done < <(grep '^U' "$UNDO")
   mv -f "$tmp" "$out"
 }
 
 # report_stop <index of the step where the job stopped>: what failed, where, and what to do; nothing is undone
-report_stop() {
+fill_fail() {   # fill_fail <index>: the step, node, command and last output line of a stop (or a refusal)
   local i=$1 last
   JOB[fail_no]=$((i + 1)); JOB[fail_stage]=${S_STAGE[$i]:-}; JOB[fail_step]=${S_ID[$i]:-}; JOB[fail_node]=${S_NODE[$i]:-}
-  JOB[fail_command]=""
-  [ -n "$LAST_ACTION" ] && [ "${S_STATE[$i]}" = failed ] && JOB[fail_command]="${LAST_ACTION#* } ${LAST_ARGS}"
-  last=$(printf '%s\n' "$OUT" | grep -v '^[[:space:]]*$' | tail -1 | cut -c1-300)
-  JOB[fail_stderr]=""
-  [ "${S_STATE[$i]}" = failed ] && JOB[fail_stderr]=$last
+  JOB[fail_command]="" JOB[fail_stderr]=""
+  if [ "${S_STATE[$i]}" = failed ] && [ -n "$LAST_ACTION" ]; then
+    JOB[fail_command]="${LAST_ACTION#* } ${LAST_ARGS}"
+    [ -n "${JOB[fail_node]}" ] || JOB[fail_node]=${LAST_ACTION%% *}
+    last=$(printf '%s\n' "$OUT" | grep -v '^[[:space:]]*$' | grep -v '^@@' | tail -1 | cut -c1-300)
+    JOB[fail_stderr]=$last
+  fi
+  [ -n "${JOB[fail_node]}" ] || JOB[fail_node]=$L
   JOB[error_action]=$(action_for "$FAIL_CODE")
+}
+report_stop() {
+  local i=$1
+  fill_fail "$i"
   JOB[undone]=no
   : > "$JOB_DIR/maybe_running"
   if [ "${STOP_BLOCKED:-0}" = 1 ] || { [ "$TIMED_OUT" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
     printf '%s\t%s\t%s\n' "${LAST_ACTION%% *}" "${LAST_ACTION#* }" \
       "$(one_line "no result came back; check on the node whether it still runs: ${LAST_ACTION#* } ${LAST_ARGS}")" > "$JOB_DIR/maybe_running"
+    # the next plan or run on that node checks it first (earlier_busy)
+    [[ ${JOB[lost_actions]:-} == *"${LAST_ACTION} ${LAST_ARGS};"* ]] || JOB[lost_actions]+="${LAST_ACTION} ${LAST_ARGS};"
   fi
   write_changes "$((i + 1))"
   job_write
@@ -1623,6 +1683,9 @@ if ! lock_edit lock_take_fn; then
 fi
 if [ -z "$SSH_CONFIG" ] || [ ! -f "$SSH_CONFIG" ]; then JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail; fi
 [ -f "$NODE_SCRIPT_L" ] || { JOB[error]=node_script_missing; JOB[message]="$NODE_SCRIPT_L is missing"; finish fail; }
+if [ -z "$NODE_SHA" ] && { [ "$ACTION" = plan ] || [ "$ACTION" = run ]; }; then
+  JOB[error]=no_reference_hash; JOB[message]="no --node-script-sha256: the nodes' scripts cannot be checked"; finish fail
+fi
 
 if ! parse_inputs; then JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail; fi
 
@@ -1668,8 +1731,9 @@ fi
 S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
 steps_write
 if ! st_precheck; then
-  JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[case]=$CASE_NO; JOB[error_action]=$(action_for "$FAIL_CODE")
+  JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[case]=$CASE_NO
   step_set 0 failed "$FAIL_MSG"
+  fill_fail 0
   finish fail
 fi
 # where this server keeps its log copies (S18 checks there which copy folders the job makes)
@@ -1689,6 +1753,7 @@ for i in "${!S_ID[@]}"; do
   else
     [ -n "${S_NODE[$i]}" ] && nc_set "${S_NODE[$i]}" "$FAIL_CODE" "$FAIL_MSG"
     step_set "$i" failed "$FAIL_MSG"
+    fill_fail "$i"
     JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail
   fi
 done

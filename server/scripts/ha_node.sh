@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261130.1
+SCRIPT_VERSION=5.0.0-20261130.2
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -316,7 +316,7 @@ node_reload_ensure() {   # reload when heartbeat runs; without heartbeat the fil
 repl_procs() {   # repl_procs <node>: copylogdb/applylogdb processes for that node
   local f a
   for f in /proc/[0-9]*/cmdline; do
-    a=$(tr '\0' ' ' < "$f" 2>/dev/null) || continue
+    a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
     case $a in *copylogdb*"@$1 "*|*copylogdb*"@$1"|*applylogdb*"_$1 "*|*applylogdb*"_$1") echo "$a" ;; esac
   done
 }
@@ -351,7 +351,7 @@ node_busy() {
   for f in /proc/[0-9]*/cmdline; do
     # not this call itself (its shell, the ssh session's shell, the pipeline of this loop)
     case ${f%/cmdline} in "/proc/$$"|"/proc/$PPID"|"/proc/$BASHPID") continue ;; esac
-    a=$(tr '\0' ' ' < "$f" 2>/dev/null) || continue
+    a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
     [[ $a == *"${pat[0]}"* ]] || continue
     # the utilities that change something, not someone's status call
     case ${pat[0]} in
