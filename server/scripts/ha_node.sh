@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261130.2
+SCRIPT_VERSION=5.0.0-20261130.3
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -391,6 +391,8 @@ node_server_pids() {   # node server_pids <db>... : "<db> <pid> <pid start time>
 node_hb_status() { timeout 30 cubrid heartbeat status 2>&1 </dev/null; }
 
 node_exists() { local p; for p in "$@"; do [ -e "$p" ] && echo "EXISTS $p" || echo "MISSING $p"; done; }
+# realpath <path>... : "REAL <path> <real path>" (links resolved; the part that does not exist yet stays as written)
+node_realpath() { local p; for p in "$@"; do echo "REAL $p $(readlink -m "$p")"; done; }
 
 # keep_old <db> [<node>...] : move what is there aside; print MOVED/PARENT/CREATED/EMPTY lines. The volume and log
 # folders come from this node's databases.txt, the log copy folders are <copy base>/<db>_<node> of the given HA nodes
@@ -545,7 +547,7 @@ allowed() {
   case $a in
     version|info|hb_status) return 0 ;;
     resolve|mode|server_pids|server_start|server_ensure|server_stop|server_stop_ensure) names_ok "$@" ;;
-    free|writable|exists) paths_ok "$@" ;;
+    free|writable|exists|realpath) paths_ok "$@" ;;
     master_down|master_start|ha_start|ha_stop|reload|reload_ensure) [ $# -eq 0 ] ;;
     repl) [[ $1 == start || $1 == stop ]] && names_ok "$2" && [ $# -eq 2 ] ;;
     repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
@@ -577,6 +579,7 @@ node_dispatch() {
     resolve) node_resolve "$@" ;;
     free) node_free_bytes "$@" ;;
     writable) node_writable "$@" ;;
+    realpath) node_realpath "$@" ;;
     mode) node_mode "$@" ;;
     conf_edit) node_conf_edit "$@" ;;
     dbtxt_put) node_dbtxt_put "$@" ;;
