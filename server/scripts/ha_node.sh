@@ -19,7 +19,8 @@
 # Each call prints its result between "@@BEGIN" and "@@END <status>", so text from login files does not mix in.
 
 {
-SCRIPT_VERSION=5.0.0-20261130.1  # bump the last part whenever this file changes (build identifier)
+# build identifier: bump the last part whenever this file changes
+SCRIPT_VERSION=5.0.0-20261130.1
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
