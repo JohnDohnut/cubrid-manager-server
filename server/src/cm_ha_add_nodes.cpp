@@ -65,6 +65,7 @@
 
 #include <grp.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 #include <pwd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -128,6 +129,13 @@ namespace
 	  }
       }
     return true;
+  }
+
+  /* dotted IPv4 only (what cubrid_hosts.conf takes) */
+  bool valid_ipv4 (const string &s)
+  {
+    struct in_addr a;
+    return s.size () <= 15 && s.find_first_not_of ("0123456789.") == string::npos && inet_pton (AF_INET, s.c_str (), &a) == 1;
   }
 
   bool valid_fp (const string &s)
@@ -1086,6 +1094,7 @@ namespace
   struct node_in
   {
     string role, host, port, user, fp, pw;
+    string ip;			/* optional: the address to log in to (the node keeps its name in the job) */
   };
 
   /* new_nodes / existing_nodes of a request; the passwords are taken out of the request */
@@ -1126,6 +1135,7 @@ namespace
 	  }
 	n.user = req_str (e, "os_user");
 	n.fp = req_str (e, "hostkey_sha256");
+	n.ip = req_str (e, "ip");
 	bool ok = true;
 	if (with_role && n.role != "slave" && n.role != "replica")
 	  {
@@ -1150,6 +1160,11 @@ namespace
 	else if (!valid_fp (n.fp))
 	  {
 	    *bad = where + "hostkey_sha256";
+	    ok = false;
+	  }
+	else if (!n.ip.empty () && !valid_ipv4 (n.ip))
+	  {
+	    *bad = where + "ip";
 	    ok = false;
 	  }
 	else if (n.pw.empty () || n.pw.find ('\n') != string::npos || n.pw.find ('\0') != string::npos)
@@ -1502,6 +1517,7 @@ namespace
   struct node_result
   {
     string host, port, user;
+    string ip;			/* given: ssh goes to this address, the name stays the node's name */
     string code, message;	/* code: "ok" or an error code */
     vector<host_key> keys;	/* what the node offers */
     host_key key;		/* the confirmed one */
@@ -1512,6 +1528,12 @@ namespace
     {
     }
   };
+
+  /* where ssh connects: the given address, else the name */
+  const string &target (const node_result &r)
+  {
+    return r.ip.empty () ? r.host : r.ip;
+  }
 
   void set_error (node_result *r, const string &code, const string &message)
   {
@@ -1666,7 +1688,7 @@ namespace
     struct addrinfo hints, *ai = NULL;
     memset (&hints, 0, sizeof (hints));
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo (r->host.c_str (), r->port.c_str (), &hints, &ai) != 0 || ai == NULL)
+    if (getaddrinfo (target (*r).c_str (), r->port.c_str (), &hints, &ai) != 0 || ai == NULL)
       {
 	set_error (r, "name_unresolved", "the name cannot be resolved on this server");
 	return;
@@ -1676,7 +1698,7 @@ namespace
       string out, err;
       vector<string> env = ssh_env ({ });
       double limit = (double) (deadline - now_ms ()) / 1000;
-      run_cmd ({ t.keyscan, "-T", "10", "-p", r->port, r->host }, &env, NULL, &out, &err, limit > 12 ? 12 : limit < 1 ? 1 : limit);
+      run_cmd ({ t.keyscan, "-T", "10", "-p", r->port, target (*r) }, &env, NULL, &out, &err, limit > 12 ? 12 : limit < 1 ? 1 : limit);
       for (const string &line : split (out, '\n'))
 	{
 	  std::istringstream in (line);
@@ -1805,7 +1827,7 @@ namespace
     vector<string> argv = { t.ssh };
     vector<string> opts = node_opts (cfg, *r, false);
     argv.insert (argv.end (), opts.begin (), opts.end ());
-    argv.insert (argv.end (), { "-T", r->host, "true" });
+    argv.insert (argv.end (), { "-T", target (*r), "true" });
     string out, err;
     vector<string> env = ssh_env ({ });
     double limit = (double) (deadline - now_ms ()) / 1000;
@@ -1887,7 +1909,7 @@ namespace
       }
     vector<string> opts = node_opts (cfg, *r, true);
     argv.insert (argv.end (), opts.begin (), opts.end ());
-    argv.push_back (r->host);
+    argv.push_back (target (*r));
     vector<string> env = ssh_env ({ "SSH_ASKPASS=" + askpass_path (), "SSH_ASKPASS_REQUIRE=force", "DISPLAY=x",
 				    "HA_ASKPASS_FIFO=" + fifo
 				  });
@@ -2002,7 +2024,7 @@ namespace
 	    /* an expired password logs in, but the node then runs nothing: found here, not at the first step */
 	    vector<string> cmd = { t.ssh };
 	    cmd.insert (cmd.end (), opts.begin (), opts.end ());
-	    cmd.insert (cmd.end (), { "-T", r->host, "true" });
+	    cmd.insert (cmd.end (), { "-T", target (*r), "true" });
 	    string out, err;
 	    vector<string> cenv = ssh_env ({ });
 	    run_cmd (cmd, &cenv, NULL, &out, &err, left (10));
@@ -2196,7 +2218,7 @@ namespace
     string s = "# written by the manager for one run of ha_add_nodes; it holds no secret\n";
     for (const node_result &r : nodes)
       {
-	s += "Host " + r.host + "\n  HostName " + r.host + "\n	Port " + r.port + "\n  User " + r.user + "\n  ControlPath " + r.ctl
+	s += "Host " + r.host + "\n  HostName " + target (r) + "\n	Port " + r.port + "\n  User " + r.user + "\n  ControlPath " + r.ctl
 	     + "\n  UserKnownHostsFile " + r.kh + "\n  HostKeyAlgorithms " + r.alg + "\n  HostKeyAlias " + r.alias + "\n";
       }
     return s + common_ssh_config ();
@@ -2262,6 +2284,7 @@ namespace
     {
       node_result *r = &s->nodes[i];
       r->host = nodes[i].host;
+      r->ip = nodes[i].ip;
       r->port = nodes[i].port;
       r->user = nodes[i].user;
       r->code = "ok";
@@ -2520,7 +2543,7 @@ echo "CHECK_DONE=yes"
     vector<string> argv = { t.ssh };
     vector<string> opts = node_opts (cfg, *r, true);
     argv.insert (argv.end (), opts.begin (), opts.end ());
-    argv.insert (argv.end (), { "-T", r->host, "/bin/sh" });
+    argv.insert (argv.end (), { "-T", target (*r), "/bin/sh" });
     string in = NODE_QUERY, out, err;
     vector<string> env = ssh_env ({ });
     int rc = run_cmd (argv, &env, &in, &out, &err, limit_sec);
@@ -2625,7 +2648,8 @@ echo "CHECK_DONE=yes"
 
 /*
  * ha_check_ssh: host key first (no password), then the login with the confirmed key.
- * request: host, ssh_port, os_user, hostkey_sha256 (after the first call), os_password (with the key)
+ * request: host, ssh_port, os_user, hostkey_sha256 (after the first call), os_password (with the key),
+ *	    ip (optional: log in to this IPv4 address; host stays the node's name)
  * response: result ("ok", "hostkey_unknown" or an error code), message, action (what the user can do),
  *	     hostkey_type, hostkey_sha256, hostkeys[], and after a login what the node has (remote_*)
  */
@@ -2639,9 +2663,9 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
       request["os_password"] = "";
     }
   string host = req_str (request, "host"), port = req_str (request, "ssh_port", "22"), user = req_str (request, "os_user");
-  string fp = req_str (request, "hostkey_sha256");
+  string fp = req_str (request, "hostkey_sha256"), ip = req_str (request, "ip");
   if (!valid_name (host) || !valid_port (port) || !valid_name (user) || (!fp.empty () && !valid_fp (fp))
-      || pw.find ('\n') != string::npos)
+      || (!ip.empty () && !valid_ipv4 (ip)) || pw.find ('\n') != string::npos)
     {
       wipe (pw);
       return fail_resp (response, "invalid host, ssh_port, os_user or hostkey_sha256");
@@ -2658,6 +2682,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
   std::map<string, string> kv;
   string missing, why, local_version;
   r.host = host;
+  r.ip = ip;
   r.port = port;
   r.user = user;
   r.code = "ok";
@@ -2909,6 +2934,38 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
       for (node_in &n : olds)
 	{
 	  args.insert (args.end (), { "--existing", n.host + ":" + n.port + ":" + n.user });
+	}
+      /* host names: cubrid_hosts (default: the job writes cubrid_hosts.conf on every node) or os_hosts */
+      string names = req_str (request, "name_resolution", "cubrid_hosts");
+      if (names != "cubrid_hosts" && names != "os_hosts")
+	{
+	  return give_up ("invalid name_resolution (cubrid_hosts or os_hosts)");
+	}
+      args.insert (args.end (), { "--name-resolution", names });
+      for (const vector<node_in> *v : { &news, &olds })
+	{
+	  for (const node_in &n : *v)
+	    {
+	      if (!n.ip.empty ())
+		{
+		  args.insert (args.end (), { "--node-ip", n.host + "=" + n.ip });
+		}
+	    }
+	}
+      /* addresses of other names the nodes look up: [{name, ip}] */
+      Json::Value &he = request["hosts_entries"];
+      if (!he.isNull () && !he.isArray ())
+	{
+	  return give_up ("invalid hosts_entries (must be an array)");
+	}
+      for (Json::UInt i = 0; he.isArray () && i < he.size (); i++)
+	{
+	  string hn = he[i].isObject () ? req_str (he[i], "name") : "", hi = he[i].isObject () ? req_str (he[i], "ip") : "";
+	  if (!valid_name (hn) || !valid_ipv4 (hi))
+	    {
+	      return give_up ("invalid hosts_entries[" + std::to_string (i) + "]");
+	    }
+	  args.insert (args.end (), { "--hosts-entry", hn + "=" + hi });
 	}
       const char *paths[][2] = { { "repl_log_home", "--repl-log-home" }, { "backup_path", "--backup-path" },
 	{ "remote_backup_path", "--remote-backup-path" }
@@ -3281,6 +3338,27 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	}
     }
   response["preflight_failures"] = pf;
+  /* nodes whose cub_master still runs on the host names it read at its start (the job wrote new ones) */
+  Json::Value rp (Json::arrayValue);
+  std::istringstream rps (state_of (dir, "restart_pending"));
+  while (std::getline (rps, pl))
+    {
+      vector<string> f = split (pl, '\t');
+      if (f.size () >= 2 && !f[0].empty ())
+	{
+	  Json::Value e;
+	  e["host"] = f[0];
+	  Json::Value rs (Json::arrayValue);
+	  for (const string &c : split (f[1], ','))
+	    {
+	      rs.append (c);
+	    }
+	  e["reasons"] = rs;
+	  e["detail"] = f.size () >= 3 ? f[2] : "";
+	  rp.append (e);
+	}
+    }
+  response["restart_pending"] = rp;
   /* per node: the login (C3) and what the script found on it (S2) */
   response["node_checks"] = node_checks_json (state_of (dir, "node_checks"));
   Json::Value lost (Json::arrayValue);

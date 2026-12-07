@@ -34,6 +34,12 @@
 #     --no-start-ha                   prepare the new nodes but do not start HA on them
 #     --transfer-limit-mb <n>         send each backup at most <n> MB (MiB) per second (default 16, as the manual's
 #                                     scp -l 131072; 0: no limit) to spare the backup source's disk and network
+#     --name-resolution <cubrid_hosts|os_hosts>   how CUBRID finds the nodes by name (default cubrid_hosts: the job
+#                                     writes the names to every node's $CUBRID/conf/cubrid_hosts.conf and sets
+#                                     use_user_hosts=yes; os_hosts: the OS (/etc/hosts, DNS) as before, nothing written).
+#                                     A node already on use_user_hosts=yes makes it cubrid_hosts anyway.
+#     --node-ip <host>=<ipv4>         the address of a node (the one the manager logged in to); repeat
+#     --hosts-entry <name>=<ipv4>     the address of another name the nodes look up; repeat
 #     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
 #
 # Every value is an argument; nothing in this file is meant to be edited. Passwords never reach this script: the
@@ -100,7 +106,7 @@ ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
-DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=()
+DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
     --job-dir) JOB_DIR=$2; shift 2 ;;
@@ -122,6 +128,9 @@ while [ $# -gt 0 ]; do
     --auto-rollback) AUTO_ROLLBACK=1; shift ;;
     --no-start-ha) START_HA=0; shift ;;
     --transfer-limit-mb) TRANSFER_MB=$2; shift 2 ;;
+    --name-resolution) NAME_RES=$2; shift 2 ;;
+    --node-ip) NODE_IP_ARG+=("$2"); shift 2 ;;
+    --hosts-entry) HOSTS_ARG+=("$2"); shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -426,6 +435,9 @@ trap 'CANCEL=1; log "cancel requested"' TERM INT
 
 NEW_HOST=() NEW_ROLE=() NEW_PORT=() NEW_USER=()
 EX_HOST=() EX_PORT=() EX_USER=() EX_ROLE=()
+declare -A GIVEN_IP=()
+EXTRA_NAMES=()   # --hosts-entry names: in the table even when no node looks them up
+ipv4_ok() { [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && [ "${BASH_REMATCH[1]}" -le 255 ] && [ "${BASH_REMATCH[2]}" -le 255 ] && [ "${BASH_REMATCH[3]}" -le 255 ] && [ "${BASH_REMATCH[4]}" -le 255 ]; }
 parse_inputs() {
   local s r h p u
   for s in "${NEW_SPEC[@]}"; do
@@ -444,6 +456,19 @@ parse_inputs() {
     [ -z "$s" ] || valid_path "$s" || { fail usage "bad path $s"; return 1; }
   done
   valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail usage "bad --ha-group or --ha-port-id"; return 1; }
+  case $NAME_RES in cubrid_hosts|os_hosts) ;; *) fail usage "bad --name-resolution $NAME_RES"; return 1 ;; esac
+  for s in "${NODE_IP_ARG[@]}"; do
+    h=${s%%=*} p=${s#*=}
+    valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --node-ip $s"; return 1; }
+    [[ " ${NEW_HOST[*]} ${EX_HOST[*]} " == *" $h "* ]] || { fail usage "--node-ip $h: not a node of the job"; return 1; }
+    GIVEN_IP[${h,,}]=$p
+  done
+  for s in "${HOSTS_ARG[@]}"; do
+    EXTRA_NAMES+=("${s%%=*}")
+    h=${s%%=*} p=${s#*=}
+    valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --hosts-entry $s"; return 1; }
+    GIVEN_IP[${h,,}]=$p
+  done
   case $ACTION in plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
   local all=" " x
   for x in "${NEW_HOST[@]}" "${EX_HOST[@]}"; do
@@ -706,6 +731,164 @@ compare_ha_params() {
 }
 
 # a path of this server rebased onto a new node: under its $CUBRID_DATABASES if it is under ours, else as it is
+# ------------------------------------------------ names (cubrid_hosts.conf)
+
+# The names the nodes' CUBRID looks up: the HA nodes, localhost, the hosts of databases.txt, the brokers'
+# PREFERRED_HOSTS and ha_tcp_ping_hosts, of every node (each node's file gets the whole table). The address of a
+# name: the one the request gives, else what the nodes use now (their cubrid_hosts.conf where use_user_hosts=yes,
+# else the OS); the nodes that do not know a name are left out of the comparison.
+NAME_USED=""
+H_NAMES=() H_ENTRIES=()   # lower-case keys in order; "name=ip" for hosts_write
+declare -A H_DISP=() H_USED=() H_IP=() H_BYNODE=() H_PROB=() H_MSG=() H_CONS=() F_LINE=() F_IP=()
+NAME_FAIL_CODE="" NAME_FAIL_MSG=""
+RP_PLAN=()   # "host<TAB>reason codes" the plan expects (a cub_master that keeps running on the old content)
+
+is_yes() { case ${1,,} in yes|y|1|true|on) return 0 ;; esac; return 1; }
+fqdn_ok() {   # the engine's host name rule for cubrid_hosts.conf
+  local s=$1 l
+  [ ${#s} -le 255 ] && [[ $s =~ ^[A-Za-z0-9.-]+$ ]] && ! ipv4_ok "$s" || return 1
+  local IFS=.
+  for l in $s; do [[ $l =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] && [ ${#l} -le 63 ] || return 1; done
+  [[ $s != .* && $s != *. && $s != *..* ]]
+}
+name_add() {   # name_add <name> <used_by>
+  local n=$1 k
+  [ -n "$n" ] || return 0
+  ipv4_ok "$n" && return 0
+  k=${n,,}
+  [ -n "${H_DISP[$k]:-}" ] || { H_DISP[$k]=$n; H_NAMES+=("$k"); }
+  [[ " ${H_USED[$k]:-} " == *" $2 "* ]] || H_USED[$k]+="${H_USED[$k]:+ }$2"
+}
+node_lines() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }   # every line of a key (kv takes the first)
+
+name_check() {
+  local h k v x n ip info vals loop count cnt=0 all=("$L" "${EX_HOST[@]}" "${NEW_HOST[@]}") ask=()
+  local -A byn=() seen_ip=()
+  NAME_USED=$NAME_RES
+  for h in "${all[@]}"; do
+    is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || continue
+    if [ "$NAME_USED" != cubrid_hosts ]; then
+      NAME_USED=cubrid_hosts
+      WARN+=("$h already finds names with cubrid_hosts.conf (use_user_hosts=yes): the job writes the names to cubrid_hosts.conf on every node")
+    fi
+  done
+  for h in "${all[@]}"; do name_add "$h" ha_node; done
+  name_add localhost localhost
+  for x in "${EXTRA_NAMES[@]}"; do name_add "$x" request; done
+  for h in "${all[@]}"; do
+    info=${NODE_INFO[$h]}
+    while IFS= read -r v; do v=${v#*:}; for x in ${v//:/ }; do name_add "$x" databases_txt; done; done < <(node_lines "$info" DBHOST)
+    for x in $(kv "$info" PREFERRED); do name_add "$x" preferred_hosts; done
+    for x in $(kv "$info" TCP_PING); do name_add "$x" ha_tcp_ping_hosts; done
+    while read -r ip n; do
+      [ -n "$n" ] || continue
+      [ -n "${F_LINE["$h ${n,,}"]:-}" ] || F_LINE["$h ${n,,}"]=$ip
+      [ -n "${F_IP["$h $ip"]:-}" ] || F_IP["$h $ip"]=${n,,}
+    done < <(node_lines "$info" HOSTS_LINE)
+  done
+  for k in "${H_NAMES[@]}"; do valid_name "${H_DISP[$k]}" && ask+=("${H_DISP[$k]}"); done
+  for h in "${all[@]}"; do
+    if ! on_node "$h" 60 0 getent_ips "${ask[@]}"; then WARN+=("$h: the names could not be looked up there: $(one_line "$OUT" | cut -c1-200)"); continue; fi
+    while read -r x n ip; do [ "$x" = IP ] && [ "$ip" != - ] && byn["$h ${n,,}"]=$ip; done <<< "$OUT"
+  done
+  for k in "${H_NAMES[@]}"; do
+    vals=" " loop=0 count=0 H_BYNODE[$k]=""
+    for h in "${all[@]}"; do
+      if is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)"; then v=${F_LINE["$h $k"]:-}; else v=${byn["$h $k"]:-}; fi
+      H_BYNODE[$k]+="$h=$v "
+      [ -n "$v" ] || continue
+      if [ "$k" != localhost ] && [[ $v == 127.* ]]; then loop=1; continue; fi
+      [[ $vals == *" $v "* ]] || { vals+="$v "; count=$((count + 1)); }
+    done
+    H_IP[$k]="" H_PROB[$k]="" H_MSG[$k]="" H_CONS[$k]=true
+    [ $count -le 1 ] || H_CONS[$k]=false
+    if [ -n "${GIVEN_IP[$k]:-}" ]; then
+      H_IP[$k]=${GIVEN_IP[$k]}
+      [ $count -eq 0 ] || [ "$vals" = " ${H_IP[$k]} " ] || H_CONS[$k]=false
+    elif [ "$k" = localhost ]; then H_IP[$k]=127.0.0.1
+    elif [ $count -eq 1 ]; then v=${vals# }; H_IP[$k]=${v% }
+    elif [ $count -gt 1 ]; then H_PROB[$k]=inconsistent; H_MSG[$k]="the nodes have different addresses for it:${vals% }"
+    elif [ $loop = 1 ]; then H_PROB[$k]=loopback; H_MSG[$k]="only a loopback address (127.x) for it; the other nodes cannot reach that"
+    else H_PROB[$k]=unresolved; H_MSG[$k]="no node knows its address"
+    fi
+    if [ -z "${H_PROB[$k]}" ] && ! fqdn_ok "${H_DISP[$k]}"; then
+      H_PROB[$k]=invalid_name; H_MSG[$k]="cubrid_hosts.conf takes letters, digits, '-' and '.' only (labels up to 63)"
+    fi
+    ip=${H_IP[$k]}
+    if [ -z "${H_PROB[$k]}" ] && [ -n "$ip" ]; then
+      if [ -n "${seen_ip[$ip]:-}" ]; then
+        H_PROB[$k]=ip_shared; H_MSG[$k]="$ip is also ${H_DISP[${seen_ip[$ip]}]}; cubrid_hosts.conf keeps one name per address"
+      else
+        seen_ip[$ip]=$k
+      fi
+      for h in "${all[@]}"; do
+        x=${F_LINE["$h $k"]:-}
+        if [ -n "$x" ] && [ "$x" != "$ip" ]; then H_PROB[$k]=conflict; H_MSG[$k]="cubrid_hosts.conf of $h has $x for it"; break; fi
+        x=${F_IP["$h $ip"]:-}
+        if [ -n "$x" ] && [ "$x" != "$k" ]; then H_PROB[$k]=conflict; H_MSG[$k]="cubrid_hosts.conf of $h has $ip for $x"; break; fi
+      done
+    fi
+    [ -n "${H_PROB[$k]}" ] || H_ENTRIES+=("${H_DISP[$k]}=$ip")
+    if [ -n "${H_PROB[$k]}" ]; then
+      cnt=$((cnt + 1))
+      if [ "$NAME_USED" = cubrid_hosts ]; then
+        [ -n "$NAME_FAIL_CODE" ] || case ${H_PROB[$k]} in
+          unresolved|loopback) NAME_FAIL_CODE=hosts_unresolved ;;
+          inconsistent) NAME_FAIL_CODE=hosts_inconsistent ;;
+          conflict|ip_shared) NAME_FAIL_CODE=hosts_conflict ;;
+          *) NAME_FAIL_CODE=hosts_invalid ;;
+        esac
+        NAME_FAIL_MSG+="${NAME_FAIL_MSG:+; }${H_DISP[$k]}: ${H_MSG[$k]}"
+      elif [ "${H_PROB[$k]}" != unresolved ] && [ "${H_PROB[$k]}" != invalid_name ]; then
+        WARN+=("${H_DISP[$k]}: ${H_MSG[$k]}")
+      fi
+    fi
+  done
+  [ "$NAME_USED" = cubrid_hosts ] || return 0
+  # the nodes whose cub_master keeps running through the job (it read the files when it started)
+  for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+    [ "$(kv "${NODE_INFO[$h]}" CUB_MASTER)" = yes ] || continue
+    if [[ " ${NEW_HOST[*]} " == *" $h "* ]]; then [ "$START_HA" = 0 ] || continue
+    elif [ "$LOCAL_STATE" = single ]; then continue
+    fi
+    local codes=""
+    for k in "${H_NAMES[@]}"; do
+      [ -n "${H_PROB[$k]}" ] && continue
+      [ -n "${F_LINE["$h $k"]:-}" ] || { codes=hosts_added; break; }
+    done
+    is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || codes+="${codes:+,}use_user_hosts_changed"
+    [ -n "$codes" ] && RP_PLAN+=("$h"$'\t'"$codes")
+  done
+  return 0
+}
+
+# hosts_step <no> <host> <peer or -> <cub_master keeps running 0|1> <record cubrid.conf 0|1>: the job's names into
+# the node's cubrid_hosts.conf, use_user_hosts=yes, and a test with a new CUBRID process (ha_node.sh hosts_write)
+hosts_step() {
+  local no=$1 h=$2 peer=$3 keep=$4 rec=$5 cubrid added was master codes=""
+  [ "$NAME_USED" = cubrid_hosts ] || return 0
+  cubrid=$(kv "${NODE_INFO[$h]}" CUBRID)
+  [ "$rec" = 1 ] && undo_add "$no" "$h" undo_file "$cubrid/conf/cubrid.conf" "$TAG.$no"
+  undo_add "$no" "$h" undo_file "$cubrid/conf/cubrid_hosts.conf" "$TAG.$no"
+  if ! on_node "$h" 120 0 hosts_write "$TAG.$no" "$peer" "${H_ENTRIES[@]}"; then
+    case $OUT in
+      *CONFLICT*) fail hosts_conflict "$h: $(printf '%s\n' "$OUT" | sed -n 's/^CONFLICT //p' | head -1)" ;;
+      *INVALID*) fail hosts_invalid "$h cubrid_hosts.conf: $(printf '%s\n' "$OUT" | sed -n 's/^INVALID //p' | head -1)" ;;
+      *PRETEST_FAILED*) fail name_pretest_failed "$h: $(printf '%s\n' "$OUT" | sed -n 's/^PRETEST_FAILED //p' | head -1)" ;;
+      *) fail config_edit_failed "$h cubrid_hosts.conf: $(one_line "$OUT" | cut -c1-300)" ;;
+    esac
+    return 1
+  fi
+  added=$(printf '%s\n' "$OUT" | sed -n 's/^ADDED //p'); was=$(printf '%s\n' "$OUT" | sed -n 's/^WAS //p')
+  master=$(printf '%s\n' "$OUT" | sed -n 's/^MASTER //p')
+  log "$h cubrid_hosts.conf: added ${added:-nothing}, use_user_hosts was ${was:-no}"
+  [ "$keep" = 1 ] && [ "$master" = yes ] || return 0
+  [ -n "$added" ] && codes=hosts_added
+  is_yes "$was" || codes+="${codes:+,}use_user_hosts_changed"
+  [ -n "$codes" ] && printf '%s\t%s\t%s\n' "$h" "$codes" "cub_master runs on the old name settings${added:+ (new names: $added)}" >> "$JOB_DIR/restart_pending"
+  return 0
+}
+
 node_path() {   # node_path <host> <path>
   local p=$2
   case $p in
@@ -843,8 +1026,11 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   [ "$kind" = existing ] && compare_ha_params "$h"
   local servers
   servers=$(kv "$OUT" SERVERS)
-  on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
-  [ -z "$(kv "$OUT" UNRESOLVED)" ] || { fail precheck_failed "$h cannot resolve: $(kv "$OUT" UNRESOLVED)"; return 1; }
+  # with cubrid_hosts the names come from the job's table (name_check), so a name the OS does not know is no refusal
+  if [ "$NAME_RES" = os_hosts ]; then
+    on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
+    [ -z "$(kv "$OUT" UNRESOLVED)" ] || { fail precheck_failed "$h cannot resolve: $(kv "$OUT" UNRESOLVED)"; return 1; }
+  fi
   if [ "$kind" = existing ]; then
     local info=${NODE_INFO[$h]}
     [ "$(kv "$info" HA_NODE_LIST)" = "$NODE_LIST" ] || { fail precheck_failed "$h: ha_node_list is $(kv "$info" HA_NODE_LIST), this server has $NODE_LIST (they must be the same, in the same order)"; return 1; }
@@ -947,6 +1133,11 @@ action_for() {
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
     cancelled) echo "Nothing was undone; see the changes so far" ;;
+    hosts_unresolved) echo "Give the address of each name marked unresolved (the node's IP, or a hosts entry), then run again" ;;
+    hosts_inconsistent) echo "The nodes have different addresses for a name: give the right one with the request, then run again" ;;
+    hosts_conflict) echo "A node's cubrid_hosts.conf has the name with another address, or the address under another name: fix that file (or the address given), then run again" ;;
+    hosts_invalid) echo "A name cannot go into cubrid_hosts.conf (letters, digits, '-' and '.'): rename it or choose the OS name resolution" ;;
+    name_pretest_failed) echo "CUBRID on that node could not use the new cubrid_hosts.conf (both files were put back): check the message and the node's name settings" ;;
     archive_gone) echo "Raise log_max_archives on the master (or set force_remove_log_archives=no there), then run again: a new backup is taken" ;;
     command_failed) echo "See the command and its message on the node" ;;
     transfer_failed) echo "Check the network and the room on the receiving node" ;;
@@ -1091,6 +1282,8 @@ st_convert_config() {
     DB_HOSTS[$db]=$L
   done
   [ "$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)" = on ] || { fail config_edit_failed "cubrid.conf did not read back with ha_mode=on"; return 1; }
+  # the names last (cub_master restarts in S6 and reads them)
+  hosts_step "$no" "$L" - 0 0 || return 1
 }
 
 st_convert_restart() {
@@ -1169,6 +1362,9 @@ st_new_config() {   # <no> <host> <role>
     for x in ${DB_HOSTS[$db]//:/ }; do [[ :$hosts: == *":$x:"* || $x = localhost ]] || hosts+=":$x"; done
     on_node "$h" 60 0 dbtxt_put "$TAG.$no" "$db" "${NV[$h/$db]}" "$hosts" "${NLG[$h/$db]}" "${NLOB[$h/$db]}" || { fail config_edit_failed "$h databases.txt: $OUT"; return 1; }
   done
+  # the names before the restore and the first log copy (S13, S14: new processes read them); the new node's
+  # cub_master restarts with the HA start (S15), unless HA is not started
+  hosts_step "$no" "$h" "$MASTER_HOST" "$([ "$START_HA" = 0 ] && echo 1 || echo 0)" 0 || return 1
   log "$h ($role): ha_node_list=$(final_node_list) ha_replica_list=$(final_replica_list)"
 }
 
@@ -1306,6 +1502,11 @@ st_existing_config() {   # <no> <host>
   [ -n "$(final_replica_list)" ] && args+=("[common]" ha_replica_list "$(final_replica_list)")
   [ -n "$(final_sync)" ] && args+=("[common]" ha_copy_sync_mode "$(final_sync)")
   undo_add "$no" "$h" reload
+  # the names first: the reload starts log copies from the new nodes (new processes read cubrid_hosts.conf);
+  # cub_master itself keeps running on what it read when it started (restart_pending)
+  local peer=-
+  if [ "$START_HA" = 1 ]; then peer=${NEW_HOST[0]}; elif [ "$h" != "$MASTER_HOST" ]; then peer=$MASTER_HOST; fi
+  hosts_step "$no" "$h" "$peer" 1 1 || return 1
   undo_add "$no" "$h" undo_file "$cubrid/conf/cubrid_ha.conf" "$TAG.$no"
   on_node "$h" 60 0 conf_edit "$cubrid/conf/cubrid_ha.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "$h cubrid_ha.conf: $OUT"; return 1; }
   if [ ${#NEW_SLAVES[@]} -ge 1 ]; then
@@ -1842,6 +2043,39 @@ write_plan() {
         "$(json_str "${f8[0]}")" "$(json_str "${f8[1]}")" "${f8[2]}" "${f8[3]}" "$([ "${f8[4]}" = - ] && echo null || echo "${f8[4]}")" "${f8[5]}" "$(json_str "${f8[6]}")" "$(json_str "${f8[7]}")"
     done
     printf ']}'
+    printf ',"name_resolution":%s,"name_resolution_used":%s,"name_nodes":[' "$(json_str "$NAME_RES")" "$(json_str "$NAME_USED")"
+    local first3=1 nh ni
+    for nh in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+      ni=${NODE_INFO[$nh]:-}
+      [ $first3 = 1 ] || printf ','; first3=0
+      printf '{"host":%s,"use_user_hosts":%s,"hosts_file":%s,"cub_master":%s,"ip":%s}' "$(json_str "$nh")" \
+        "$(is_yes "$(kv "$ni" USE_USER_HOSTS)" && echo true || echo false)" "$([ "$(kv "$ni" HOSTS_FILE)" = yes ] && echo true || echo false)" \
+        "$([ "$(kv "$ni" CUB_MASTER)" = yes ] && echo true || echo false)" "$([ -n "${GIVEN_IP[${nh,,}]:-}" ] && json_str "${GIVEN_IP[${nh,,}]}" || echo null)"
+    done
+    printf '],"hosts_table":['
+    first3=1
+    local hk bn hn hv
+    for hk in "${H_NAMES[@]}"; do
+      [ $first3 = 1 ] || printf ','; first3=0
+      printf '{"name":%s,"ip":%s,"used_by":%s,"ip_by_node":{' "$(json_str "${H_DISP[$hk]}")" \
+        "$([ -n "${H_IP[$hk]}" ] && json_str "${H_IP[$hk]}" || echo null)" "$(json_arr ${H_USED[$hk]})"
+      bn=1
+      for hv in ${H_BYNODE[$hk]}; do
+        hn=${hv%%=*}
+        [ $bn = 1 ] || printf ','; bn=0
+        printf '%s:%s' "$(json_str "$hn")" "$(json_str "${hv#*=}")"
+      done
+      printf '},"consistent":%s,"problem":%s,"message":%s}' "${H_CONS[$hk]}" \
+        "$([ -n "${H_PROB[$hk]}" ] && json_str "${H_PROB[$hk]}" || echo null)" "$(json_str "${H_MSG[$hk]}")"
+    done
+    printf '],"restart_pending":['
+    first3=1
+    for hv in "${RP_PLAN[@]}"; do
+      [ $first3 = 1 ] || printf ','; first3=0
+      hn=${hv#*$'\t'}
+      printf '{"host":%s,"reasons":%s}' "$(json_str "${hv%%$'\t'*}")" "$(json_arr ${hn//,/ })"
+    done
+    printf ']'
     printf ',"warnings":%s,"steps":[' "$(json_arr "${WARN[@]}")"
     for i in "${!S_ID[@]}"; do
       [ "$i" = 0 ] || printf ','
@@ -1922,7 +2156,8 @@ if [ "$ACTION" = rollback ]; then
   NODE_LOCAL[$L]=1
   RB_NOTE=""
   rollback_all; rb=$?
-  [ $rb = 0 ] && finish rolled_back
+  # the name files are back as the running cub_masters read them
+  [ $rb = 0 ] && { rm -f "$JOB_DIR/restart_pending"; finish rolled_back; }
   JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_NOTE:+; $RB_NOTE}"
   [ $rb = 2 ] && finish rollback_blocked
   finish rollback_failed
@@ -1969,8 +2204,13 @@ for i in "${!S_ID[@]}"; do
     JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail
   fi
 done
+name_check
 archive_check
 write_plan
+if [ -n "$NAME_FAIL_CODE" ]; then
+  # the plan holds the name table, so the screen shows what is missing
+  JOB[error]=$NAME_FAIL_CODE; JOB[message]=$NAME_FAIL_MSG; JOB[error_action]=$(action_for "$NAME_FAIL_CODE"); finish fail
+fi
 if [ "$ACTION" = plan ]; then finish success; fi
 
 if [ "$LOCAL_STATE" = single ]; then
@@ -2052,6 +2292,7 @@ fi
 RB_NOTE=""
 rollback_all; rb=$?
 if [ $rb = 0 ]; then
+  rm -f "$JOB_DIR/restart_pending"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi

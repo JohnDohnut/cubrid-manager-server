@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261207.3
+SCRIPT_VERSION=5.0.0-20261207.4
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -213,6 +213,112 @@ node_info() {
   # every [common] value of cubrid_ha.conf (compared between the existing nodes)
   local k v
   while IFS=$'\t' read -r k v; do [ -n "$k" ] && echo "HA_PARAM=$k=$v"; done < <(conf_pairs "$f" "[common]")
+  # name resolution: use_user_hosts of cubrid.conf [common], the lines of cubrid_hosts.conf, and the names this
+  # node's CUBRID looks up besides the HA nodes (databases.txt hosts, brokers' PREFERRED_HOSTS, ha_tcp_ping_hosts)
+  echo "USE_USER_HOSTS=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" use_user_hosts)"
+  if [ -f "$CUBRID/conf/cubrid_hosts.conf" ]; then
+    echo "HOSTS_FILE=yes"
+    sed 's/#.*//' "$CUBRID/conf/cubrid_hosts.conf" | awk 'NF >= 2 { print "HOSTS_LINE=" $1 " " $2 }'
+  else
+    echo "HOSTS_FILE=no"
+  fi
+  awk '$1 !~ /^#/ && NF >= 4 { print "DBHOST=" $1 ":" $3 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null
+  echo "PREFERRED=$(sed 's/#.*//' "$CUBRID/conf/cubrid_broker.conf" 2>/dev/null | awk -F= 'toupper($1) ~ /^[ \t]*PREFERRED_HOSTS[ \t]*$/ { v = $2; gsub(/[ \t]/, "", v); gsub(/[:,]/, " ", v); print v }' | tr '\n' ' ')"
+  echo "TCP_PING=$(conf_get "$f" "[common]" ha_tcp_ping_hosts | tr ':,' '  ')"
+}
+
+# getent_ips <name>... : "IP <name> <first IPv4 the OS gives, or ->" (cubrid_hosts.conf takes IPv4 only)
+node_getent_ips() {
+  local n ip
+  for n in "$@"; do
+    ip=$(getent ahostsv4 "$n" 2>/dev/null | awk '{ print $1; exit }')
+    echo "IP $n ${ip:--}"
+  done
+}
+
+# hosts_check <file>: the rules the engine checks a cubrid_hosts.conf by when use_user_hosts=yes (host_lookup.c
+# handle_uhost_conf): after '#' nothing counts; each other line is an IPv4 address and one host name (letters,
+# digits, '-' and '.', labels up to 63, up to 255, not an address); a line over 511 characters is cut by the
+# reader; at least one line; up to 256 entries are kept; a name or an address already given is ignored (the first
+# wins), so two names on one address or two addresses for one name are refused here. Prints what is wrong.
+hosts_check() {
+  awk '
+    function ipv4(s,   p, n, i) { n = split(s, p, "."); if (n != 4) return 0
+      for (i = 1; i <= 4; i++) if (p[i] !~ /^[0-9]+$/ || p[i] + 0 > 255 || length(p[i]) > 3) return 0; return 1 }
+    function fqdn(s,   l, n, i) { if (s == "" || length(s) > 255 || ipv4(s)) return 0
+      n = split(s, l, "."); for (i = 1; i <= n; i++) if (l[i] !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/ || length(l[i]) > 63) return 0
+      return 1 }
+    { if (length($0) > 511) { print "line " NR " is longer than 511 characters"; bad = 1; next }
+      t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t); if (t == "") next
+      n = split(t, f, /[ \t]+/); cnt++
+      if (n != 2) { print "line " NR ": one address and one name"; bad = 1; next }
+      if (!ipv4(f[1])) { print "line " NR ": " f[1] " is not an IPv4 address"; bad = 1; next }
+      if (!fqdn(f[2])) { print "line " NR ": " f[2] " is not a host name"; bad = 1; next }
+      u = toupper(f[2])
+      if (u in name) { print "line " NR ": " f[2] " is given twice"; bad = 1; next }
+      if (f[1] in addr) { print "line " NR ": " f[1] " is already " addr[f[1]]; bad = 1; next }
+      name[u] = f[1]; addr[f[1]] = f[2] }
+    END { if (cnt == 0) { print "no entry"; bad = 1 } if (cnt > 256) { print cnt " entries, more than 256"; bad = 1 }
+          if (!("LOCALHOST" in name)) { print "no localhost entry"; bad = 1 }
+          exit bad }' "$1"
+}
+
+# hosts_write <tag> <peer or -> <name=ip>... : add the entries to cubrid_hosts.conf (the lines there stay; a name
+# already there with another address, or an address of another name, is refused), check it by the engine's rules,
+# then set use_user_hosts=yes in cubrid.conf [common] last. Both files are kept (.bak.<tag>) first. Then a new
+# CUBRID process must read them: `cubrid heartbeat status` (the settings and localhost) and, with a peer,
+# `cubrid heartbeat status -h <peer>` (the peer's name; the peer's cub_master has to run). If that fails, both files
+# go back to what they were before this call (other changes of the same step stay; the step's undo takes them).
+# "ADDED <names>", "WAS <use_user_hosts before>", "MASTER <yes|no>" (a cub_master runs on the old content).
+node_hosts_write() {
+  local tag=$1 peer=$2 f="$CUBRID/conf/cubrid_hosts.conf" c="$CUBRID/conf/cubrid.conf" e n ip tmp cur added="" out was had=0
+  shift 2
+  was=$(conf_get "$c" "[common]" use_user_hosts)
+  backup_once "$f" "$tag" && backup_once "$c" "$tag" || { echo "cannot keep copies of $f and $c"; return 1; }
+  if [ -f "$f" ]; then cp -p "$f" "$f.pre.$tag" || return 1; had=1; fi
+  cp -p "$c" "$c.pre.$tag" || return 1
+  tmp="$f.tmp.$tag"
+  if [ -f "$f" ]; then cat "$f" > "$tmp" || return 1; else : > "$tmp" || return 1; fi
+  for e in "$@"; do
+    n=${e%%=*} ip=${e#*=}
+    cur=$(sed 's/#.*//' "$tmp" | awk -v n="$n" 'NF >= 2 && toupper($2) == toupper(n) { print $1; exit }')
+    if [ -n "$cur" ]; then
+      [ "$cur" = "$ip" ] && continue
+      echo "CONFLICT $n is $cur in $f, the job has $ip"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 5
+    fi
+    cur=$(sed 's/#.*//' "$tmp" | awk -v a="$ip" 'NF >= 2 && $1 == a { print $2; exit }')
+    [ -z "$cur" ] || { echo "CONFLICT $ip is $cur in $f, the job gives it to $n too"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 5; }
+    printf '%s\t%s\n' "$ip" "$n" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    added+="$n,"
+  done
+  out=$(hosts_check "$tmp") || { echo "INVALID $(one_line "$out")"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 6; }
+  replace_file "$f" "$tmp" || return 1
+  node_conf_edit "$c" "$tag" "[common]" use_user_hosts yes >/dev/null || { echo "cannot set use_user_hosts in $c"; return 1; }
+  echo "ADDED ${added%,}"
+  echo "WAS ${was:-no}"
+  if cub_master_running; then echo "MASTER yes"; else echo "MASTER no"; fi
+  # a new process reads both now: it has to start, find localhost and (with a peer) the peer
+  out=$(timeout 30 cubrid heartbeat status 2>&1 </dev/null)
+  local why=""
+  if [[ $out == *"Could not load"* || $out == *"Invalid IP or Hostname"* ]]; then why="settings: $(one_line "$out" | cut -c1-200)"
+  elif cub_master_running && [[ $out == *"master is not running"* ]]; then why="localhost does not reach this server's cub_master"
+  elif [[ $out == *"not configured for HA"* ]]; then
+    # the settings loaded, but heartbeat answers nothing more without ha_mode: the peer is not tried
+    rm -f "$f.pre.$tag" "$c.pre.$tag"
+    echo "PRETEST settings_only (ha_mode is not on here)"
+    return 0
+  elif [ "$peer" != - ]; then
+    out=$(timeout 30 cubrid heartbeat status -h "$peer" 2>&1 </dev/null)
+    [[ $out == *"Could not connect"* || $out == *"Could not load"* ]] && why="$peer: $(one_line "$out" | cut -c1-200)"
+  fi
+  if [ -n "$why" ]; then
+    if [ $had = 1 ]; then mv -f "$f.pre.$tag" "$f"; else rm -f "$f"; fi
+    mv -f "$c.pre.$tag" "$c"
+    echo "PRETEST_FAILED $why (both files put back)"
+    return 7
+  fi
+  rm -f "$f.pre.$tag" "$c.pre.$tag"
+  echo "PRETEST ok"
 }
 
 # archive_info <db>... : per database (on the master) the archive removal settings the server runs with ([@db]
@@ -557,7 +663,7 @@ node_version() {
 # Every call names its job (--job <uuid>); the paths a call may change are this job's marked paths, the setting files,
 # and the paths of the HA databases that this node computes itself from its databases.txt and cubrid_ha.conf.
 CONF_FILES=()
-set_conf_files() { CONF_FILES=("$CUBRID/conf/cubrid.conf" "$CUBRID/conf/cubrid_ha.conf" "$CUBRID_DATABASES/databases.txt"); }
+set_conf_files() { CONF_FILES=("$CUBRID/conf/cubrid.conf" "$CUBRID/conf/cubrid_ha.conf" "$CUBRID_DATABASES/databases.txt" "$CUBRID/conf/cubrid_hosts.conf"); }
 is_conf() { local f; for f in "${CONF_FILES[@]}"; do [ "$1" = "$f" ] && return 0; done; return 1; }
 tag_ok() { [[ $1 =~ ^${JOB}\.[0-9]+$ ]]; }
 db_field() { awk -v db="$1" -v n="$2" '{ t=$0; sub(/^[ \t]+/, "", t); split(t, g, /[ \t]+/) } t !~ /^#/ && g[1] == db { print g[n]; exit }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null; }
@@ -621,7 +727,8 @@ allowed() {
     keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
     restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
     first_copylog) is_ha_db "$1" && names_ok "$2" ;;
-    archive_info|used_bytes) names_ok "$@" ;;
+    archive_info|used_bytes|getent_ips) names_ok "$@" ;;
+    hosts_write) tag_ok "$1" && { [ "$2" = - ] || valid_name "$2"; } && { shift 2; for p in "$@"; do valid_name "${p%%=*}" && [[ ${p#*=} =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1; done; } ;;
     backup) names_ok "$1" && [ -n "$(db_field "$1" 2)" ] && valid_path "$2" && under_backup "$2" ;;
     *) return 1 ;;
   esac
@@ -671,6 +778,8 @@ node_dispatch() {
     first_copylog) node_first_copylog "$@" ;;
     archive_info) node_archive_info "$@" ;;
     used_bytes) node_used_bytes "$@" ;;
+    getent_ips) node_getent_ips "$@" ;;
+    hosts_write) node_hosts_write "$@" ;;
     *) echo "unknown node action $action"; false ;;
   esac
 }
