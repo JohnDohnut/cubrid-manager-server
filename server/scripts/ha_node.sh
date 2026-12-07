@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261207.1
+SCRIPT_VERSION=5.0.0-20261207.2
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -213,6 +213,36 @@ node_info() {
   # every [common] value of cubrid_ha.conf (compared between the existing nodes)
   local k v
   while IFS=$'\t' read -r k v; do [ -n "$k" ] && echo "HA_PARAM=$k=$v"; done < <(conf_pairs "$f" "[common]")
+}
+
+# archive_info <db>... : per database (on the master) the archive removal settings the server runs with ([@db]
+# over [common]; defaults: log_max_archives INT_MAX = none removed, force_remove_log_archives yes) and its archive
+# files <db>_lgar<n> in the log folder: "ARV <db> <force> <max> <count> <first n> <last n> <per hour>" (per hour:
+# archives made per hour over the newest ten, empty with fewer than two)
+node_archive_info() {
+  local db c force max logd n first last files=() t0 t1 per
+  c="$CUBRID/conf/cubrid.conf"
+  for db in "$@"; do
+    force=$(conf_get "$c" "[@$db]" force_remove_log_archives); [ -n "$force" ] || force=$(conf_get "$c" "[common]" force_remove_log_archives)
+    max=$(conf_get "$c" "[@$db]" log_max_archives); [ -n "$max" ] || max=$(conf_get "$c" "[common]" log_max_archives)
+    case ${force:-yes} in no|NO|n|N|false|FALSE|0|off|OFF) force=no ;; *) force=yes ;; esac
+    [[ ${max:-} =~ ^[0-9]+$ ]] || max=2147483647
+    logd=$(db_field "$db" 4)
+    files=()
+    if [ -n "$logd" ]; then
+      for n in "$logd/${db}_lgar"[0-9]*; do [ -f "$n" ] && files+=("$n"); done
+    fi
+    first="" last="" per=""
+    if [ ${#files[@]} -gt 0 ]; then
+      first=$(printf '%s\n' "${files[@]}" | sed "s|.*_lgar||" | sort -n | head -1)
+      last=$(printf '%s\n' "${files[@]}" | sed "s|.*_lgar||" | sort -n | tail -1)
+      if [ ${#files[@]} -ge 2 ]; then
+        read -r t0 t1 n <<< "$(stat -c %Y "${files[@]}" | sort -n | tail -10 | awk 'NR == 1 { a = $1 } { b = $1; k++ } END { print a, b, k }')"
+        [ "$t1" -gt "$t0" ] && per=$(( (n - 1) * 3600 / (t1 - t0) ))
+      fi
+    fi
+    echo "ARV $db $force $max ${#files[@]} ${first:--} ${last:--} ${per:--}"
+  done
 }
 
 # the nearest folder of a path that exists (the path itself when it exists)
@@ -575,6 +605,7 @@ allowed() {
     keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
     restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
     first_copylog) is_ha_db "$1" && names_ok "$2" ;;
+    archive_info) names_ok "$@" ;;
     backup) names_ok "$1" && [ -n "$(db_field "$1" 2)" ] && valid_path "$2" && under_backup "$2" ;;
     *) return 1 ;;
   esac
@@ -622,6 +653,7 @@ node_dispatch() {
     recv_size) node_recv_size "$@" ;;
     version) node_version ;;
     first_copylog) node_first_copylog "$@" ;;
+    archive_info) node_archive_info "$@" ;;
     *) echo "unknown node action $action"; false ;;
   esac
 }

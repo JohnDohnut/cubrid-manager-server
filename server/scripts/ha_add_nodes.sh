@@ -622,6 +622,49 @@ check_ha_values() {
 declare -A N_CUBDB=() N_HOME=() N_MASTER=() N_COPYBASE=() N_OTHERS_UP=() N_OTHERS_REG=() NV=() NLG=() NLOB=()
 ENV_DIFF=() HA_DIFF=()   # "host<TAB>key<TAB>its value<TAB>this server's value" (warnings, plan env_diffs / ha_param_diffs)
 declare -A DB_BYTES=()   # the size of each database's volume folder (the backup is about that size)
+ARV_CHECK=()   # "db<TAB>force<TAB>max<TAB>count<TAB>per hour<TAB>window s<TAB>status<TAB>message" (plan archive_check)
+
+# archive_check: can the master remove an archive the new nodes still need before they copy from it? A new node
+# starts copying the master's log at the backup's position only at S14. Until then nothing holds those archives:
+# with force_remove_log_archives=no the server keeps what the slowest attached log copy (copylogdb) still needs,
+# and keeps everything when none is attached (log_page_buffer.c logpb_remove_archive_logs_exceed_limit); with yes,
+# or with attached copies that are caught up, only the newest log_max_archives remain. So the risk is: more than
+# log_max_archives archives made between the backup and S14 (rate: the master's recent archives). Only warns; an
+# archive that is really gone fails S14 (archive_gone).
+archive_check() {
+  local line db force max cnt first last per win need st msg
+  on_node "$MASTER_HOST" 60 0 archive_info "${D[@]}" || { WARN+=("the master's archive logs could not be checked: $(one_line "$OUT" | cut -c1-200)"); return 0; }
+  # the window: the transfer at the limit (upper bound; 100 MB/s without a limit) and 10 minutes for backup, restore
+  # and the first copy
+  local rate=$(( TRANSFER_MB > 0 ? TRANSFER_MB * 1048576 : 104857600 )) others
+  # the nodes that copy the master's log now (a single server or a one-node HA group: none)
+  others=$(( $(list_hosts "$NODE_LIST" | wc -w) + $(list_hosts "$REPLICA_LIST" | wc -w) - 1 ))
+  [ "$others" -lt 0 ] && others=0
+  win=$(( (${JOB[backup_bytes]:-0} * ${#NEW_HOST[@]} + rate - 1) / rate + 600 ))
+  while read -r line; do
+    set -- $line
+    [ "${1:-}" = ARV ] || continue
+    db=$2 force=$3 max=$4 cnt=$5 first=$6 last=$7 per=$8
+    st=ok msg=""
+    if [ "$max" = 2147483647 ]; then
+      msg="log_max_archives is not set: archives are not removed"
+    elif [ "$force" = no ] && [ "$others" -eq 0 ]; then
+      msg="no other node copies from the master until the new nodes do: force_remove_log_archives=no keeps every archive"
+    elif [ "$per" = - ]; then
+      st=warn; msg="only the newest $max archives are kept (force_remove_log_archives=$force) and the rate is unknown ($cnt archives); if the master writes much during the work, raise log_max_archives there first"
+    else
+      need=$(( (per * win + 3599) / 3600 ))
+      if [ "$need" -ge "$max" ]; then
+        st=warn; msg="about $need archives may be made in about $(( win / 60 )) minutes of work ($per per hour), more than log_max_archives=$max kept: the archive a new node starts from can be removed; raise log_max_archives on the master for the work"
+      else
+        msg="about $need archives in about $(( win / 60 )) minutes ($per per hour), within log_max_archives=$max"
+      fi
+    fi
+    [ "$force" = yes ] && [ "$max" != 2147483647 ] && [ "$st" = ok ] && { st=warn; msg="force_remove_log_archives=yes on the master: archives are removed beyond log_max_archives=$max whatever the slaves still need; $msg"; }
+    ARV_CHECK+=("$db"$'\t'"$force"$'\t'"$max"$'\t'"$cnt"$'\t'"$per"$'\t'"$win"$'\t'"$st"$'\t'"$msg")
+    [ "$st" = warn ] && WARN+=("$db on $MASTER_HOST: $msg")
+  done <<< "$OUT"
+}
 
 # compare_env <host>: the login environment the manual asks to be the same on every node (PATH, LD_LIBRARY_PATH,
 # CUBRID_TMP, TMPDIR). Each node's own $CUBRID is read as "$CUBRID" first: the installation folder may differ per
@@ -898,6 +941,7 @@ action_for() {
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
     cancelled) echo "Nothing was undone; see the changes so far" ;;
+    archive_gone) echo "Raise log_max_archives on the master (or set force_remove_log_archives=no there), then run again: a new backup is taken" ;;
     command_failed) echo "See the command and its message on the node" ;;
     transfer_failed) echo "Check the network and the room on the receiving node" ;;
     precheck_failed) echo "See the message" ;;
@@ -1195,8 +1239,15 @@ st_restore() {   # <no> <host> <db>
 st_first_copylog() {   # <no> <host> <db>
   local no=$1 h=$2 db=$3 dir="${N_HOME[$2]}/$3_$MASTER_HOST"
   undo_add "$no" "$h" remove "$dir"
-  on_node "$h" 3600 0 first_copylog "$db" "$MASTER_HOST" \
-    || { fail command_failed "$h: copylogdb $db failed ($RC): $(one_line "$OUT" | tail -c 300)"; return 1; }
+  if ! on_node "$h" 3600 0 first_copylog "$db" "$MASTER_HOST"; then
+    # error -97 (ER_LOG_NOTIN_ARCHIVE): the master no longer has the archive the backup's position is in
+    if [[ $OUT == *"unable to find log page"* ]]; then
+      fail archive_gone "$h: the master $MASTER_HOST no longer has the archive log $db needs from the backup on: $(one_line "$OUT" | tail -c 200)"
+    else
+      fail command_failed "$h: copylogdb $db failed ($RC): $(one_line "$OUT" | tail -c 300)"
+    fi
+    return 1
+  fi
 }
 
 # ------------------------------------------------ D: HA start on the new nodes
@@ -1771,6 +1822,15 @@ write_plan() {
       printf ',{"host":%s,"copylogdb":%s,"applylogdb":%s}' "$(json_str "${NEW_HOST[$i]}")" "$c" "$c"
     done
     printf '],"env_diffs":%s,"ha_param_diffs":%s' "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")"
+    printf ',"archive_check":{"master":%s,"databases":[' "$(json_str "$MASTER_HOST")"
+    local r f8 first2=1
+    for r in "${ARV_CHECK[@]}"; do
+      f8=(); while :; do f8+=("${r%%$'\t'*}"); [[ $r == *$'\t'* ]] || break; r=${r#*$'\t'}; done
+      [ $first2 = 1 ] || printf ','; first2=0
+      printf '{"db":%s,"force_remove_log_archives":%s,"log_max_archives":%s,"archives":%s,"archives_per_hour":%s,"window_seconds":%s,"status":%s,"message":%s}' \
+        "$(json_str "${f8[0]}")" "$(json_str "${f8[1]}")" "${f8[2]}" "${f8[3]}" "$([ "${f8[4]}" = - ] && echo null || echo "${f8[4]}")" "${f8[5]}" "$(json_str "${f8[6]}")" "$(json_str "${f8[7]}")"
+    done
+    printf ']}'
     printf ',"warnings":%s,"steps":[' "$(json_arr "${WARN[@]}")"
     for i in "${!S_ID[@]}"; do
       [ "$i" = 0 ] || printf ','
@@ -1898,6 +1958,7 @@ for i in "${!S_ID[@]}"; do
     JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail
   fi
 done
+archive_check
 write_plan
 if [ "$ACTION" = plan ]; then finish success; fi
 
