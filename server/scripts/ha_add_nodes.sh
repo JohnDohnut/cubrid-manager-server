@@ -600,6 +600,11 @@ st_precheck() {
   on_node "$L" 60 0 free "$BK_PATH"
   free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
   JOB[backup_bytes]=$need
+  # a closer estimate of each backup: the used data pages (the backup source is this server)
+  local w
+  if on_node "$L" 300 0 used_bytes "${D[@]}"; then
+    while read -r w db sz; do [ "$w" = USED ] && [[ $sz =~ ^[0-9]+$ ]] && DB_EST[$db]=$sz; done <<< "$OUT"
+  fi
   [ "${free:-0}" -gt "$need" ] || { fail no_room "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
   for i in "${!EX_HOST[@]}"; do NODE_LOCAL[${EX_HOST[$i]}]=0; done
   for i in "${!NEW_HOST[@]}"; do NODE_LOCAL[${NEW_HOST[$i]}]=0; done
@@ -621,7 +626,8 @@ check_ha_values() {
 
 declare -A N_CUBDB=() N_HOME=() N_MASTER=() N_COPYBASE=() N_OTHERS_UP=() N_OTHERS_REG=() NV=() NLG=() NLOB=()
 ENV_DIFF=() HA_DIFF=()   # "host<TAB>key<TAB>its value<TAB>this server's value" (warnings, plan env_diffs / ha_param_diffs)
-declare -A DB_BYTES=()   # the size of each database's volume folder (the backup is about that size)
+declare -A DB_BYTES=()   # the size of each database's volume folder (an upper bound of its backup)
+declare -A DB_EST=()     # its permanent data pages in use (spacedb): closer, a backup is often smaller still
 ARV_CHECK=()   # "db<TAB>force<TAB>max<TAB>count<TAB>per hour<TAB>window s<TAB>status<TAB>message" (plan archive_check)
 
 # archive_check: can the master remove an archive the new nodes still need before they copy from it? A new node
@@ -1804,7 +1810,12 @@ write_plan() {
     for db in "${D[@]}"; do
       [ $first = 1 ] || printf ','; first=0
       secs=null; [ $rate -gt 0 ] && secs=$(( (${DB_BYTES[$db]:-0} * ${#NEW_HOST[@]} + rate - 1) / rate ))
-      printf '{"db":%s,"backup_bytes_max":%s,"transfer_seconds_max":%s}' "$(json_str "$db")" "${DB_BYTES[$db]:-0}" "$secs"
+      local est=null estsecs=null
+      if [ -n "${DB_EST[$db]:-}" ]; then
+        est=${DB_EST[$db]}; [ $rate -gt 0 ] && estsecs=$(( (est * ${#NEW_HOST[@]} + rate - 1) / rate ))
+      fi
+      printf '{"db":%s,"backup_bytes_max":%s,"transfer_seconds_max":%s,"backup_bytes_est":%s,"transfer_seconds_est":%s}' \
+        "$(json_str "$db")" "${DB_BYTES[$db]:-0}" "$secs" "$est" "$estsecs"
     done
     secs=null; [ $rate -gt 0 ] && secs=$(( (${JOB[backup_bytes]:-0} * ${#NEW_HOST[@]} + rate - 1) / rate ))
     printf '],"transfer_seconds_max":%s,' "$secs"

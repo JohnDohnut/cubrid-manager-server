@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261207.2
+SCRIPT_VERSION=5.0.0-20261207.3
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -242,6 +242,22 @@ node_archive_info() {
       fi
     fi
     echo "ARV $db $force $max ${#files[@]} ${first:--} ${last:--} ${per:--}"
+  done
+}
+
+# used_bytes <db>... : "USED <db> <bytes>" of the permanent data pages in use (cubrid spacedb, client mode; "-" when
+# it cannot be read, e.g. the database does not run). A backup holds these pages at most; often fewer.
+node_used_bytes() {
+  local db out ps pages
+  for db in "$@"; do
+    out=$(timeout 60 cubrid spacedb -s --size-unit=PAGE "$db@localhost" 2>/dev/null </dev/null)
+    ps=$(printf '%s\n' "$out" | sed -n 's/.*with pagesize \([0-9.]*\)K.*/\1/p' | head -1)
+    pages=$(printf '%s\n' "$out" | awk '$1 == "PERMANENT" && $2 == "PERMANENT" && $3 == "DATA" { print $5; exit }')
+    if [[ $ps =~ ^[0-9]+(\.[0-9]+)?$ && $pages =~ ^[0-9]+$ ]]; then
+      echo "USED $db $(awk -v p="$pages" -v s="$ps" 'BEGIN { printf "%.0f", p * s * 1024 }')"
+    else
+      echo "USED $db -"
+    fi
   done
 }
 
@@ -605,7 +621,7 @@ allowed() {
     keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
     restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
     first_copylog) is_ha_db "$1" && names_ok "$2" ;;
-    archive_info) names_ok "$@" ;;
+    archive_info|used_bytes) names_ok "$@" ;;
     backup) names_ok "$1" && [ -n "$(db_field "$1" 2)" ] && valid_path "$2" && under_backup "$2" ;;
     *) return 1 ;;
   esac
@@ -654,6 +670,7 @@ node_dispatch() {
     version) node_version ;;
     first_copylog) node_first_copylog "$@" ;;
     archive_info) node_archive_info "$@" ;;
+    used_bytes) node_used_bytes "$@" ;;
     *) echo "unknown node action $action"; false ;;
   esac
 }
