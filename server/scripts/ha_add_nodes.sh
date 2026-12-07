@@ -846,17 +846,24 @@ name_check() {
   done
   [ "$NAME_USED" = cubrid_hosts ] || return 0
   # the nodes whose cub_master keeps running through the job (it read the files when it started)
+  local codes adds master_keeps
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
-    [ "$(kv "${NODE_INFO[$h]}" CUB_MASTER)" = yes ] || continue
-    if [[ " ${NEW_HOST[*]} " == *" $h "* ]]; then [ "$START_HA" = 0 ] || continue
-    elif [ "$LOCAL_STATE" = single ]; then continue
-    fi
-    local codes=""
+    adds=0 codes=""
     for k in "${H_NAMES[@]}"; do
       [ -n "${H_PROB[$k]}" ] && continue
-      [ -n "${F_LINE["$h $k"]:-}" ] || { codes=hosts_added; break; }
+      [ -n "${F_LINE["$h $k"]:-}" ] || { adds=1; break; }
     done
-    is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || codes+="${codes:+,}use_user_hosts_changed"
+    [ $adds = 1 ] || ! is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || continue
+    master_keeps=1
+    [ "$(kv "${NODE_INFO[$h]}" CUB_MASTER)" = yes ] || master_keeps=0
+    if [[ " ${NEW_HOST[*]} " == *" $h "* ]]; then [ "$START_HA" = 0 ] || master_keeps=0
+    elif [ "$LOCAL_STATE" = single ]; then master_keeps=0
+    fi
+    if [ $master_keeps = 1 ]; then
+      [ $adds = 1 ] && codes=hosts_added
+      is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || codes+="${codes:+,}use_user_hosts_changed"
+    fi
+    [ "$(kv "${NODE_INFO[$h]}" BROKER)" = yes ] && codes+="${codes:+,}broker_restart"
     [ -n "$codes" ] && RP_PLAN+=("$h"$'\t'"$codes")
   done
   return 0
@@ -880,12 +887,21 @@ hosts_step() {
     return 1
   fi
   added=$(printf '%s\n' "$OUT" | sed -n 's/^ADDED //p'); was=$(printf '%s\n' "$OUT" | sed -n 's/^WAS //p')
-  master=$(printf '%s\n' "$OUT" | sed -n 's/^MASTER //p')
+  master=$(printf '%s\n' "$OUT" | sed -n 's/^MASTER //p'); broker=$(printf '%s\n' "$OUT" | sed -n 's/^BROKER //p')
   log "$h cubrid_hosts.conf: added ${added:-nothing}, use_user_hosts was ${was:-no}"
-  [ "$keep" = 1 ] && [ "$master" = yes ] || return 0
-  [ -n "$added" ] && codes=hosts_added
-  is_yes "$was" || codes+="${codes:+,}use_user_hosts_changed"
-  [ -n "$codes" ] && printf '%s\t%s\t%s\n' "$h" "$codes" "cub_master runs on the old name settings${added:+ (new names: $added)}" >> "$JOB_DIR/restart_pending"
+  [ -n "$added" ] || ! is_yes "$was" || return 0
+  local detail=""
+  if [ "$keep" = 1 ] && [ "$master" = yes ]; then
+    [ -n "$added" ] && codes=hosts_added
+    is_yes "$was" || codes+="${codes:+,}use_user_hosts_changed"
+    detail="cub_master runs on the old host name settings${added:+ (new names: $added)}"
+  fi
+  # the job never restarts brokers: their CAS keep the old lookups until cubrid broker restart
+  if [ "$broker" = yes ]; then
+    codes+="${codes:+,}broker_restart"
+    detail+="${detail:+; }the broker's CAS keep the old lookups until cubrid broker restart"
+  fi
+  [ -n "$codes" ] && printf '%s\t%s\t%s\n' "$h" "$codes" "$detail" >> "$JOB_DIR/restart_pending"
   return 0
 }
 

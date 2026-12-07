@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261207.4
+SCRIPT_VERSION=5.0.0-20261207.5
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -60,18 +60,18 @@ node_env_bootstrap() {
   export CUBRID CUBRID_DATABASES
 }
 
-cub_master_running() {
-  local f c me
-  me=$(id -u)
+own_proc_running() {   # own_proc_running <program>: a process of this account runs it
+  local f c
   for f in /proc/[0-9]*; do
     [ -O "$f" ] || continue
     c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
     case " $c" in
-      " cub_master "*|*"/cub_master "*) return 0 ;;
+      " $1 "*|*"/$1 "*) return 0 ;;
     esac
   done
   return 1
 }
+cub_master_running() { own_proc_running cub_master; }
 
 # key=value of one [section] (last value wins)
 conf_get() {
@@ -198,6 +198,7 @@ node_info() {
   echo "HA_SYNC=$(conf_get "$f" "[common]" ha_copy_sync_mode)"
   echo "HA_COPY_LOG_BASE=$(conf_get "$f" "[common]" ha_copy_log_base)"
   if cub_master_running; then echo "CUB_MASTER=yes"; else echo "CUB_MASTER=no"; fi
+  if own_proc_running cub_broker; then echo "BROKER=yes"; else echo "BROKER=no"; fi
   echo "SERVERS=$(cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
   echo "DBTXT=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
   # name:volume:log of every registered database (S2 refuses paths that overlap another database's)
@@ -240,9 +241,11 @@ node_getent_ips() {
 # handle_uhost_conf): after '#' nothing counts; each other line is an IPv4 address and one host name (letters,
 # digits, '-' and '.', labels up to 63, up to 255, not an address); a line over 511 characters is cut by the
 # reader; at least one line; up to 256 entries are kept; a name or an address already given is ignored (the first
-# wins), so two names on one address or two addresses for one name are refused here. Prints what is wrong.
+# wins), so two names on one address or two addresses for one name are refused here. localhost and, given as the
+# second argument, this server's own host name have to be there (`cubrid broker start` fails without its own name;
+# the cubrid commands reach cub_master through localhost). Prints what is wrong.
 hosts_check() {
-  awk '
+  awk -v self="${2:-}" '
     function ipv4(s,   p, n, i) { n = split(s, p, "."); if (n != 4) return 0
       for (i = 1; i <= 4; i++) if (p[i] !~ /^[0-9]+$/ || p[i] + 0 > 255 || length(p[i]) > 3) return 0; return 1 }
     function fqdn(s,   l, n, i) { if (s == "" || length(s) > 255 || ipv4(s)) return 0
@@ -260,6 +263,7 @@ hosts_check() {
       name[u] = f[1]; addr[f[1]] = f[2] }
     END { if (cnt == 0) { print "no entry"; bad = 1 } if (cnt > 256) { print cnt " entries, more than 256"; bad = 1 }
           if (!("LOCALHOST" in name)) { print "no localhost entry"; bad = 1 }
+          if (self != "" && !(toupper(self) in name)) { print "no entry for this server'"'"'s own name " self; bad = 1 }
           exit bad }' "$1"
 }
 
@@ -269,7 +273,9 @@ hosts_check() {
 # CUBRID process must read them: `cubrid heartbeat status` (the settings and localhost) and, with a peer,
 # `cubrid heartbeat status -h <peer>` (the peer's name; the peer's cub_master has to run). If that fails, both files
 # go back to what they were before this call (other changes of the same step stay; the step's undo takes them).
-# "ADDED <names>", "WAS <use_user_hosts before>", "MASTER <yes|no>" (a cub_master runs on the old content).
+# "ADDED <names>", "WAS <use_user_hosts before>", "MASTER <yes|no>" (a cub_master runs on the old content),
+# "BROKER <yes|no>" (a broker runs: its CAS keep the old lookups). The test: `heartbeat status` catches a bad file and
+# a missing localhost; only `status -h <peer>` catches a missing peer name.
 node_hosts_write() {
   local tag=$1 peer=$2 f="$CUBRID/conf/cubrid_hosts.conf" c="$CUBRID/conf/cubrid.conf" e n ip tmp cur added="" out was had=0
   shift 2
@@ -291,12 +297,14 @@ node_hosts_write() {
     printf '%s\t%s\n' "$ip" "$n" >> "$tmp" || { rm -f "$tmp"; return 1; }
     added+="$n,"
   done
-  out=$(hosts_check "$tmp") || { echo "INVALID $(one_line "$out")"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 6; }
+  out=$(hosts_check "$tmp" "$(uname -n)") || { echo "INVALID $(one_line "$out")"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 6; }
   replace_file "$f" "$tmp" || return 1
   node_conf_edit "$c" "$tag" "[common]" use_user_hosts yes >/dev/null || { echo "cannot set use_user_hosts in $c"; return 1; }
   echo "ADDED ${added%,}"
   echo "WAS ${was:-no}"
   if cub_master_running; then echo "MASTER yes"; else echo "MASTER no"; fi
+  # a broker keeps its CAS's lookups until `cubrid broker restart` (reset is not enough; a new CAS reads the new file)
+  if own_proc_running cub_broker; then echo "BROKER yes"; else echo "BROKER no"; fi
   # a new process reads both now: it has to start, find localhost and (with a peer) the peer
   out=$(timeout 30 cubrid heartbeat status 2>&1 </dev/null)
   local why=""
