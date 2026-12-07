@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261130.3
+SCRIPT_VERSION=5.0.0-20261207.1
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -204,6 +204,15 @@ node_info() {
   echo "DBPATHS=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 ":" $2 ":" $4 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
   if timeout 15 cubrid heartbeat status </dev/null 2>/dev/null | grep -q "HA-Node Info"; then echo "HEARTBEAT=yes"; else echo "HEARTBEAT=no"; fi
   echo "CUBRID_PORT_ID=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" cubrid_port_id)"
+  # the login shell's environment: the CUBRID processes started from that shell run with it (compared between
+  # nodes, the manual asks them to be the same); env, not echo, so an unset variable is no error in csh
+  local e
+  while IFS= read -r e; do
+    case $e in PATH=*|LD_LIBRARY_PATH=*|CUBRID_TMP=*|TMPDIR=*) echo "ENV_$e" ;; esac
+  done < <(case $sh_ in */csh|*/tcsh) "$sh_" -c env ;; *) bash -l -c env ;; esac </dev/null 2>/dev/null)
+  # every [common] value of cubrid_ha.conf (compared between the existing nodes)
+  local k v
+  while IFS=$'\t' read -r k v; do [ -n "$k" ] && echo "HA_PARAM=$k=$v"; done < <(conf_pairs "$f" "[common]")
 }
 
 # the nearest folder of a path that exists (the path itself when it exists)

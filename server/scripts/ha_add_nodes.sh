@@ -598,6 +598,40 @@ check_ha_values() {
 # ------------------------------------------------ S2 node checks
 
 declare -A N_CUBDB=() N_HOME=() N_MASTER=() N_COPYBASE=() N_OTHERS_UP=() N_OTHERS_REG=() NV=() NLG=() NLOB=()
+ENV_DIFF=() HA_DIFF=()   # "host<TAB>key<TAB>its value<TAB>this server's value" (warnings, plan env_diffs / ha_param_diffs)
+
+# compare_env <host>: the login environment the manual asks to be the same on every node (PATH, LD_LIBRARY_PATH,
+# CUBRID_TMP, TMPDIR). Each node's own $CUBRID is read as "$CUBRID" first: the installation folder may differ per
+# node. A difference only warns.
+compare_env() {
+  local h=$1 key mine theirs lc hc
+  lc=$(kv "${NODE_INFO[$L]}" CUBRID); hc=$(kv "${NODE_INFO[$h]}" CUBRID)
+  for key in PATH LD_LIBRARY_PATH CUBRID_TMP TMPDIR; do
+    mine=$(kv "${NODE_INFO[$L]}" "ENV_$key"); theirs=$(kv "${NODE_INFO[$h]}" "ENV_$key")
+    [ -n "$lc" ] && mine=${mine//$lc/\$CUBRID}
+    [ -n "$hc" ] && theirs=${theirs//$hc/\$CUBRID}
+    [ "$mine" = "$theirs" ] && continue
+    ENV_DIFF+=("$h"$'\t'"$key"$'\t'"$theirs"$'\t'"$mine")
+    WARN+=("$h: $key differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})")
+  done
+}
+
+# compare_ha_params <host>: an existing node's cubrid_ha.conf against this server's. The manual asks every HA
+# parameter but ha_mode, ha_copy_sync_mode and ha_ping_hosts to be the same; the node lists are compared (strictly)
+# in st_node_check and ha_copy_log_base is per node. A difference only warns.
+compare_ha_params() {
+  local h=$1 k v mine theirs
+  declare -A a=() b=()
+  while IFS= read -r v; do v=${v#HA_PARAM=}; a[${v%%=*}]=${v#*=}; done < <(printf '%s\n' "${NODE_INFO[$L]}" | grep '^HA_PARAM=')
+  while IFS= read -r v; do v=${v#HA_PARAM=}; b[${v%%=*}]=${v#*=}; done < <(printf '%s\n' "${NODE_INFO[$h]}" | grep '^HA_PARAM=')
+  for k in $(printf '%s\n' "${!a[@]}" "${!b[@]}" | sort -u); do
+    case $k in ha_mode|ha_copy_sync_mode|ha_ping_hosts|ha_node_list|ha_replica_list|ha_copy_log_base) continue ;; esac
+    mine=${a[$k]-}; theirs=${b[$k]-}
+    [ "$mine" = "$theirs" ] && continue
+    HA_DIFF+=("$h"$'\t'"$k"$'\t'"$theirs"$'\t'"$mine")
+    WARN+=("$h: cubrid_ha.conf $k differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})")
+  done
+}
 
 # a path of this server rebased onto a new node: under its $CUBRID_DATABASES if it is under ours, else as it is
 node_path() {   # node_path <host> <path>
@@ -733,6 +767,8 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   [ "$(kv "$OUT" VERSION)" = "$VERSION" ] || { fail version_mismatch "$h: CUBRID $(kv "$OUT" VERSION), this server $VERSION"; return 1; }
   N_CUBDB[$h]=$(kv "$OUT" CUBRID_DATABASES)
   N_MASTER[$h]=$(kv "$OUT" CUB_MASTER)
+  compare_env "$h"
+  [ "$kind" = existing ] && compare_ha_params "$h"
   local servers
   servers=$(kv "$OUT" SERVERS)
   on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
@@ -1606,6 +1642,18 @@ json_str() {
 }
 json_arr() { local first=1 x; printf '['; for x in "$@"; do [ $first = 1 ] || printf ','; first=0; json_str "$x"; done; printf ']'; }
 
+diff_json() {   # diff_json "host<TAB>key<TAB>value<TAB>local value"... : [{"host","key","value","local_value"}]
+  local r first=1 h k v lv
+  printf '['
+  for r in "$@"; do
+    # split by hand: a tab IFS would merge the empty fields (a value that is not set)
+    h=${r%%$'\t'*}; r=${r#*$'\t'}; k=${r%%$'\t'*}; r=${r#*$'\t'}; v=${r%%$'\t'*}; lv=${r#*$'\t'}
+    [ $first = 1 ] || printf ','; first=0
+    printf '{"host":%s,"key":%s,"value":%s,"local_value":%s}' "$(json_str "$h")" "$(json_str "$k")" "$(json_str "$v")" "$(json_str "$lv")"
+  done
+  printf ']'
+}
+
 write_plan() {
   local i h db first=1 tmp="$JOB_DIR/plan.tmp" final_n final_r k=${#D[@]}
   final_n=$(final_node_list); final_r=$(final_replica_list)
@@ -1687,7 +1735,8 @@ write_plan() {
       [ "${NEW_ROLE[$i]}" = replica ] && c=$(( nn * k ))
       printf ',{"host":%s,"copylogdb":%s,"applylogdb":%s}' "$(json_str "${NEW_HOST[$i]}")" "$c" "$c"
     done
-    printf '],"warnings":%s,"steps":[' "$(json_arr "${WARN[@]}")"
+    printf '],"env_diffs":%s,"ha_param_diffs":%s' "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")"
+    printf ',"warnings":%s,"steps":[' "$(json_arr "${WARN[@]}")"
     for i in "${!S_ID[@]}"; do
       [ "$i" = 0 ] || printf ','
       printf '{"no":%s,"stage":%s,"id":%s,"title":%s,"node":%s,"db":%s,"actor":"script"}' "$((i + 1))" "$(json_str "${S_STAGE[$i]}")" \
