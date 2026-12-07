@@ -2940,6 +2940,16 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 	{
 	  args.push_back ("--no-start-ha");
 	}
+      /* MB (MiB) per second for each backup sent; 0: no limit. Without it the script's default (16) applies */
+      string limit = req_str (request, "transfer_limit_mb_per_sec");
+      if (!limit.empty ())
+	{
+	  if (limit.size () > 5 || limit.find_first_not_of ("0123456789") != string::npos)
+	    {
+	      return give_up ("invalid transfer_limit_mb_per_sec");
+	    }
+	  args.insert (args.end (), { "--transfer-limit-mb", limit });
+	}
     }
   else
     {

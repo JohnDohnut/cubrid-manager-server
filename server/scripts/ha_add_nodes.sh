@@ -32,6 +32,8 @@
 #     --auto-rollback                 on failure or cancel, undo what the job changed (off: stop there and report)
 #     --rollback-convert              (with an undo) after the promotion, go back to a single server as well
 #     --no-start-ha                   prepare the new nodes but do not start HA on them
+#     --transfer-limit-mb <n>         send each backup at most <n> MB (MiB) per second (default 16, as the manual's
+#                                     scp -l 131072; 0: no limit) to spare the backup source's disk and network
 #     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
 #
 # Every value is an argument; nothing in this file is meant to be edited. Passwords never reach this script: the
@@ -97,7 +99,7 @@ usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-c
 ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
-CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0
+CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -119,12 +121,14 @@ while [ $# -gt 0 ]; do
     --rollback-convert) ROLLBACK_CONVERT=1; shift ;;
     --auto-rollback) AUTO_ROLLBACK=1; shift ;;
     --no-start-ha) START_HA=0; shift ;;
+    --transfer-limit-mb) TRANSFER_MB=$2; shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 case $ACTION in plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
+[[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
 mkdir -p "$JOB_DIR" || exit 2
@@ -269,6 +273,20 @@ READ
 # A call of the node script: on stdin a line with the number of arguments, then each argument ended by a NUL
 # ("--job" <uuid> <action> <args...>); for recv the file follows (FEED_DATA from byte FEED_FROM).
 FEED_DATA="" FEED_FROM=0
+# throttle <bytes per second>: stdin to stdout, at most that many bytes in each second (no extra tools: dd reads
+# up to a second's worth, then the rest of the second is slept away)
+throttle() {
+  local per=$1 bs=65536 cnt t0 ms bytes
+  cnt=$(( (per + bs - 1) / bs ))
+  while :; do
+    t0=$(date +%s%N)
+    { bytes=$(dd bs=$bs count=$cnt iflag=fullblock 2>&1 >&3 | sed -n 's/^\([0-9]*\) bytes.*/\1/p'); } 3>&1
+    # the end of the data (a short read): no wait after the last part
+    [ "${bytes:-0}" -lt $(( cnt * bs )) ] && return 0
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    [ $ms -lt 1000 ] && sleep "0.$(printf '%03d' $(( 1000 - ms )))"
+  done
+}
 write_call() {   # write_call <file> <action> [args...]
   local f=$1
   shift
@@ -299,7 +317,11 @@ on_node() {
   if [ -n "$FEED_DATA" ]; then
     # the call and then the data, through a FIFO so ssh (or bash) stays the direct child that run_bg stops
     fifo="$call.fifo"; mkfifo -m 600 "$fifo"
-    { cat "$call"; tail -c +$(( FEED_FROM + 1 )) "$FEED_DATA"; } > "$fifo" 2>/dev/null &
+    if [ "$TRANSFER_MB" -gt 0 ]; then
+      { cat "$call"; tail -c +$(( FEED_FROM + 1 )) "$FEED_DATA" | throttle $(( TRANSFER_MB * 1048576 )); } > "$fifo" 2>/dev/null &
+    else
+      { cat "$call"; tail -c +$(( FEED_FROM + 1 )) "$FEED_DATA"; } > "$fifo" 2>/dev/null &
+    fi
     feeder=$!
     in=$fifo
   fi
@@ -574,7 +596,7 @@ st_precheck() {
   [ "$LOCAL_STATE" = single ] || check_ha_values || return 1
   # backup room here: the size of the databases' volumes
   local need=0 free sz
-  for db in "${D[@]}"; do sz=$(du -sk "${DB_VOL[$db]}" 2>/dev/null | awk '{ print $1 * 1024 }'); need=$(( need + ${sz:-0} )); done
+  for db in "${D[@]}"; do sz=$(du -sk "${DB_VOL[$db]}" 2>/dev/null | awk '{ print $1 * 1024 }'); DB_BYTES[$db]=${sz:-0}; need=$(( need + ${sz:-0} )); done
   on_node "$L" 60 0 free "$BK_PATH"
   free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
   JOB[backup_bytes]=$need
@@ -599,6 +621,7 @@ check_ha_values() {
 
 declare -A N_CUBDB=() N_HOME=() N_MASTER=() N_COPYBASE=() N_OTHERS_UP=() N_OTHERS_REG=() NV=() NLG=() NLOB=()
 ENV_DIFF=() HA_DIFF=()   # "host<TAB>key<TAB>its value<TAB>this server's value" (warnings, plan env_diffs / ha_param_diffs)
+declare -A DB_BYTES=()   # the size of each database's volume folder (the backup is about that size)
 
 # compare_env <host>: the login environment the manual asks to be the same on every node (PATH, LD_LIBRARY_PATH,
 # CUBRID_TMP, TMPDIR). Each node's own $CUBRID is read as "$CUBRID" first: the installation folder may differ per
@@ -1722,6 +1745,18 @@ write_plan() {
         "$(json_arr ${PK_TABLES[$db]:-})" "$(json_str "${PK_MSG[$db]:-}")"
     done
     printf '],"backup_bytes":%s,"transfer_bytes":%s,' "${JOB[backup_bytes]:-0}" "$(( ${JOB[backup_bytes]:-0} * ${#NEW_HOST[@]} ))"
+    # upper bounds: the volume folder size (a backup holds only the used pages, often far less) and its transfer to
+    # all new nodes (one after the other) at the limit; null without a limit
+    local rate=$(( TRANSFER_MB * 1048576 )) secs
+    printf '"transfer_limit_mb_per_sec":%s,"databases":[' "$TRANSFER_MB"
+    first=1
+    for db in "${D[@]}"; do
+      [ $first = 1 ] || printf ','; first=0
+      secs=null; [ $rate -gt 0 ] && secs=$(( (${DB_BYTES[$db]:-0} * ${#NEW_HOST[@]} + rate - 1) / rate ))
+      printf '{"db":%s,"backup_bytes_max":%s,"transfer_seconds_max":%s}' "$(json_str "$db")" "${DB_BYTES[$db]:-0}" "$secs"
+    done
+    secs=null; [ $rate -gt 0 ] && secs=$(( (${JOB[backup_bytes]:-0} * ${#NEW_HOST[@]} + rate - 1) / rate ))
+    printf '],"transfer_seconds_max":%s,' "$secs"
     local nn
     nn=$(list_hosts "$final_n" | wc -w)
     printf '"process_increase":['
