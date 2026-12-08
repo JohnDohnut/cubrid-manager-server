@@ -22,6 +22,22 @@
 # the manager runs this file from fd 4 (the descriptor it hashed): not passed on
 exec 4<&- 2>/dev/null
 
+# manager_back <script arguments>: the script stopped this server's manager (full restart, <job dir>/manager_restart)
+# and did not start it again (killed, or the start failed): the manager only is started here
+manager_back() {
+  local a prev="" jd="" f c
+  for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
+  [ -n "$jd" ] && [ -s "$jd/manager_restart" ] || return 0
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in " cub_manager "*|*"/cub_manager "*) rm -f "$jd/manager_restart"; return 0 ;; esac
+  done
+  echo "ha_watch.sh: the script ended without starting the manager again: cubrid manager start" >> "$jd/log"
+  if setsid "$CUBRID/bin/cubrid" manager start </dev/null >> "$jd/log" 2>&1; then rm -f "$jd/manager_restart"; fi
+  return 0
+}
+
 main() {
   local cfg="" cp="" pid h
   while [ $# -gt 0 ]; do
@@ -41,6 +57,7 @@ main() {
   exec 3<&-
   # the handler makes wait return early: wait again until the script is gone
   while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
+  manager_back "$@"
   # the node blocks only (not patterns such as the common "Host *")
   for h in $(awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "$cfg"); do
     timeout 10 ssh -F "$cfg" -O exit "$h" </dev/null >/dev/null 2>&1

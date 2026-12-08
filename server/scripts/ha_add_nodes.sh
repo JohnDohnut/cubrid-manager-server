@@ -158,6 +158,8 @@ mkdir -p "$JOB_DIR" || exit 2
 UUID=$(basename "$JOB_DIR")
 TAG="$UUID"
 LOG="$JOB_DIR/log"
+MGR_MARK="$JOB_DIR/manager_restart"   # this server's manager stopped with the full restart (read by ha_watch.sh too)
+FINISHING=0
 LOCK="$CUBRID/tmp/ha_add_nodes/lock"
 mkdir -p "$(dirname "$LOCK")"
 
@@ -1678,7 +1680,29 @@ st_full_stop() {   # <no> <host>
     JOB[full_down_at]=$(epoch); job_write
     log "full restart: service interruption starts (stop order: $(fr_stop_order | sed "s/ $//"))"
   fi
+  # this server's manager stops with cubrid service stop: whatever happens next, it starts again before the job ends
+  if [ "${NODE_LOCAL[$h]:-0}" = 1 ] && [ "${FR_MANAGER[$h]}" = 1 ]; then
+    printf '%s\n' "$h" > "$MGR_MARK" || { fail command_failed "cannot write $MGR_MARK (the manager would not start again): nothing stopped"; return 1; }
+  fi
   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: heartbeat stop and cubrid service stop did not stop everything: $(one_line "$OUT" | tail -c 300)"; return 1; }
+}
+
+# manager_back: the manager of this server stopped with the full restart (MGR_MARK) starts again, the manager only
+# (nothing of HA, no database, no broker). Called by finish and on any other exit of the script; when the script is
+# killed, ha_watch.sh does the same. A failed step, a stalled old master and a rollback all end here.
+manager_back() {
+  [ -s "$MGR_MARK" ] || return 0
+  local h UNDO_FAILED=0
+  h=$(head -1 "$MGR_MARK")
+  on_node "$h" 120 0 up_rest 0 1
+  if [ "$RC" = 0 ]; then
+    rm -f "$MGR_MARK"
+    log "$h: the manager runs again"
+    return 0
+  fi
+  OUT="$h: cubrid manager start failed: $(one_line "$OUT" | cut -c1-200)"
+  log "$OUT"
+  return 1
 }
 
 st_full_start_master() {   # <no>
@@ -2378,6 +2402,8 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
 }
 
 finish() {   # finish <status>
+  FINISHING=1
+  manager_back || JOB[message]="${JOB[message]:+${JOB[message]}; }$OUT"
   JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
   job_write
   # rollback_blocked keeps the lock (a command may still run on a node) until this job is rolled back
@@ -2393,6 +2419,8 @@ if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
     case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions) JOB[${kvl%%=*}]=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
 fi
+# an exit that does not go through finish still starts this server's manager again
+trap '[ "$FINISHING" = 1 ] || manager_back' EXIT
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
 # the step table first, so the first state the manager sees already has a running step
