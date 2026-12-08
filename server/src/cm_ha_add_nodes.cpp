@@ -2787,7 +2787,8 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
 /*
  * ha_add_nodes: action plan | run | rollback | cleanup
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
- *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha
+ *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
+ *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no)
  * rollback/cleanup: uuid of the earlier job + the nodes' passwords (new_nodes / existing_nodes as before)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
@@ -2927,6 +2928,30 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 	{
 	  args.push_back ("--confirm-new-node-db-restart");
 	}
+      /* adding to a running HA group with new host names: restart every node now (confirmed) or later */
+      if (req_str (request, "confirm_full_restart") == "yes")
+	{
+	  args.push_back ("--confirm-full-restart");
+	}
+      if (req_str (request, "restart_later") == "yes")
+	{
+	  args.push_back ("--restart-later");
+	}
+      string idle = req_str (request, "master_active_idle_sec");
+      if (!idle.empty ())
+	{
+	  if (idle.size () > 5 || idle.find_first_not_of ("0123456789") != string::npos || std::stoi (idle) < 10)
+	    {
+	      return give_up ("invalid master_active_idle_sec (10 or more seconds)");
+	    }
+	  args.insert (args.end (), { "--master-active-idle-sec", idle });
+	}
+      string shb = req_str (request, "service_heartbeat", "yes");
+      if (shb != "yes" && shb != "no")
+	{
+	  return give_up ("invalid service_heartbeat (yes or no)");
+	}
+      args.insert (args.end (), { "--service-heartbeat", shb });
       for (node_in &n : news)
 	{
 	  args.insert (args.end (), { "--new", n.role + ":" + n.host + ":" + n.port + ":" + n.user });
@@ -3286,6 +3311,10 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   if (!job["downtime_sec"].empty ())
     {
       response["downtime_sec"] = atoi (job["downtime_sec"].c_str ());
+    }
+  if (!job["full_downtime_sec"].empty ())
+    {
+      response["full_restart_downtime_sec"] = atoi (job["full_downtime_sec"].c_str ());
     }
   Json::Value dbs (Json::arrayValue);
   std::istringstream ds (job["db_names"]);
