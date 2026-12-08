@@ -1694,6 +1694,7 @@ manager_back() {
   [ -s "$MGR_MARK" ] || return 0
   local h UNDO_FAILED=0
   h=$(head -1 "$MGR_MARK")
+  NODE_LOCAL[$h]=1   # the mark names this server (a rollback run has no precheck that sets it)
   on_node "$h" 120 0 up_rest 0 1
   if [ "$RC" = 0 ]; then
     rm -f "$MGR_MARK"
