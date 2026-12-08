@@ -1562,7 +1562,8 @@ st_existing_config() {   # <no> <host>
   # full restart: the undo starts the stopped nodes again, after the files below are back (the undo log runs
   # backwards), in the order of the old master first
   [ "$FULL_RESTART" = 1 ] && [ "$h" = "$MASTER_HOST" ] && undo_add "$no" "$MASTER_HOST" group_start "$IDLE_SEC" "$(join_by , "${D[@]}")" $(fr_specs)
-  undo_add "$no" "$h" reload
+  # in the full restart the undo restarts every node (group_start): no reload into a running heartbeat
+  [ "$FULL_RESTART" = 1 ] || undo_add "$no" "$h" reload
   # the names first: the reload starts log copies from the new nodes (new processes read cubrid_hosts.conf);
   # cub_master itself keeps running on what it read when it started (restart_pending). In the full restart the new
   # nodes do not run yet: the test asks the master (or nothing, on the master itself)
@@ -1744,9 +1745,11 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
   fi
 }
 
-# undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/db,db; the old master first). Nodes that
-# run HA are left as they are. The old master starts first when it does not run (with the next node right after
-# it, as it may wait for one); when it does not become active nothing more is started.
+# undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/db,db; the old master first). Runs after
+# every file is back (the undo log runs backwards). Every node that still runs HA stops first (replicas, slaves, the
+# old master last; heartbeat stop, then cubrid service stop): a running cub_master keeps the names and the log
+# copies it started with, and a reload does not drop them. Then the old master starts first (with the next node
+# right after it, as it may wait for one); when it does not become active nothing more is started.
 group_start() {
   local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m o
   IFS=, read -ra dbs <<< "$2"
@@ -1754,18 +1757,27 @@ group_start() {
   specs=("$@")
   ha_runs() { on_node "$1" 60 0 hb_status; [[ $OUT == *"HA-Node Info"* ]]; }
   mh=${specs[0]%%/*}
-  if ! ha_runs "$mh"; then
-    on_node "$mh" 60 0 ha_start_bg "$bgtag" || return 1
-    bgs+=("$mh")
-    for (( i=1; i<${#specs[@]}; i++ )); do
-      h=${specs[$i]%%/*}
-      ha_runs "$h" && continue
-      sleep 2
-      on_node "$h" 60 0 ha_start_bg "$bgtag" || return 1
-      bgs+=("$h")
-      break
-    done
-  fi
+  # the job failed before the first node stopped: the running group never read the edited files, nothing to restart
+  if [ -z "${JOB[full_down_at]:-}" ]; then log "rollback: the full restart had not stopped any node: the HA group is left as it is"; return 0; fi
+  JOB[detail]="the HA group restarts with the settings from before (stop: replicas, slaves, $mh last; start: $mh first): the service stops until $mh is active"
+  job_write
+  log "rollback: ${JOB[detail]}"
+  for (( i=${#specs[@]}-1; i>=0; i-- )); do
+    IFS=/ read -r h b m o <<< "${specs[$i]}"
+    ha_runs "$h" || continue
+    # this server's manager stops with cubrid service stop: started again however the rollback ends
+    if [ "$h" = "$L" ] && [ "$m" = 1 ]; then printf '%s\n' "$h" > "$MGR_MARK" || return 1; fi
+    on_node "$h" 900 0 down ${o//,/ } || return 1
+  done
+  on_node "$mh" 60 0 ha_start_bg "$bgtag" || return 1
+  bgs+=("$mh")
+  for (( i=1; i<${#specs[@]}; i++ )); do
+    h=${specs[$i]%%/*}
+    sleep 2
+    on_node "$h" 60 0 ha_start_bg "$bgtag" || return 1
+    bgs+=("$h")
+    break
+  done
   if ! wait_active "$mh" "$idle" "${dbs[@]}"; then
     OUT="$mh (the old master) did not become active ($OUT); the other nodes were not started"
     return 1
@@ -2002,7 +2014,7 @@ write_changes() {   # write_changes <failed step no>
       ha_stop) kk=process pp=heartbeat dd="HA started on this node" ;;
       master_start) kk=process pp=cub_master dd="stopped (it ran before)" ;;
       reload) kk=process pp=heartbeat dd="settings reloaded into the running heartbeat" ;;
-      group_start) kk=process pp="HA group" dd="full restart: the nodes were stopped and started from the old master (undo: start the ones that do not run, the old master first)" ;;
+      group_start) kk=process pp="HA group" dd="full restart: the nodes were stopped and started from the old master (undo: every node that runs HA stops, replicas first and the old master last, then all start from the old master; a second service interruption when the group runs)" ;;
       repl) kk=process pp="replication from ${a[1]}" dd="started" ;;
       *) kk=other pp="${a[*]}" dd=$kind ;;
     esac
@@ -2357,7 +2369,9 @@ write_plan() {
       sa=("$MASTER_HOST" "${NEW_HOST[@]}")
       for x in $(existing_order); do [ "$x" = "$MASTER_HOST" ] || sa+=("$x"); done
     fi
-    printf '],"stop_order":%s,"start_order":%s,"master_active_idle_sec":%s,"nodes":[' "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")" "$IDLE_SEC"
+    # the rollback of a full restart stops the group again (in stop_order) and starts it from the old master
+    printf '],"stop_order":%s,"start_order":%s,"rollback_restarts_group":%s,"master_active_idle_sec":%s,"nodes":[' "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")" \
+      "$([ "$FR_NEED" = 1 ] && echo true || echo false)" "$IDLE_SEC"
     first3=1
     if [ "$FR_NEED" = 1 ]; then
       for x in $(existing_order); do
@@ -2417,7 +2431,7 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions) JOB[${kvl%%=*}]=${kvl#*=} ;; esac
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at) JOB[${kvl%%=*}]=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
 fi
 # an exit that does not go through finish still starts this server's manager again
