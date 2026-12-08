@@ -40,6 +40,13 @@
 #                                     A node already on use_user_hosts=yes makes it cubrid_hosts anyway.
 #     --node-ip <host>=<ipv4>         the address of a node (the one the manager logged in to); repeat
 #     --hosts-entry <name>=<ipv4>     the address of another name the nodes look up; repeat
+#     --confirm-full-restart          adding to a running HA group whose nodes take new host names: every node stops
+#                                     (heartbeat stop, then cubrid service stop) and starts again from the old master
+#     --restart-later                 instead: no full restart; the nodes reload and report what needs a restart
+#     --master-active-idle-sec <n>    full restart: the old master counts as stuck when it is not active and nothing
+#                                     in its heartbeat status changed for <n> seconds (default 60)
+#     --service-heartbeat <yes|no>    the nodes this job sets up (the promoted server, the new nodes) get heartbeat in
+#                                     cubrid.conf [service] service= (yes, the default) or not (no)
 #     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
 #
 # Every value is an argument; nothing in this file is meant to be edited. Passwords never reach this script: the
@@ -106,6 +113,7 @@ ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
+CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -131,6 +139,10 @@ while [ $# -gt 0 ]; do
     --name-resolution) NAME_RES=$2; shift 2 ;;
     --node-ip) NODE_IP_ARG+=("$2"); shift 2 ;;
     --hosts-entry) HOSTS_ARG+=("$2"); shift 2 ;;
+    --confirm-full-restart) CONFIRM_FULL=1; shift ;;
+    --restart-later) RESTART_LATER=1; shift ;;
+    --master-active-idle-sec) IDLE_SEC=$2; shift 2 ;;
+    --service-heartbeat) SERVICE_HB=$2; shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -138,6 +150,8 @@ while [ $# -gt 0 ]; do
 done
 case $ACTION in plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
+[[ $IDLE_SEC =~ ^[0-9]{1,5}$ ]] && [ "$IDLE_SEC" -ge 10 ] || { echo "$PROG: bad --master-active-idle-sec (10 or more)" >&2; exit 2; }
+case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
 mkdir -p "$JOB_DIR" || exit 2
@@ -425,7 +439,7 @@ fail() { FAIL_CODE=$1; FAIL_MSG=$2; return 1; }
 # edits, reads) finish at once on the node: no answer means the connection is gone, and the job rolls back.
 may_still_run() {
   case $1 in
-    restore|first_copylog|backup|ha_start|ha_stop|server_start|server_ensure|server_stop|server_stop_ensure|master_down|master_start|reload|reload_ensure|repl|repl_stop_ensure) return 0 ;;
+    restore|first_copylog|backup|ha_start|ha_stop|server_start|server_ensure|server_stop|server_stop_ensure|master_down|master_start|reload|reload_ensure|repl|repl_stop_ensure|down|ha_start_bg|up_rest) return 0 ;;
   esac
   return 1
 }
@@ -889,6 +903,8 @@ hosts_step() {
   added=$(printf '%s\n' "$OUT" | sed -n 's/^ADDED //p'); was=$(printf '%s\n' "$OUT" | sed -n 's/^WAS //p')
   master=$(printf '%s\n' "$OUT" | sed -n 's/^MASTER //p'); broker=$(printf '%s\n' "$OUT" | sed -n 's/^BROKER //p')
   log "$h cubrid_hosts.conf: added ${added:-nothing}, use_user_hosts was ${was:-no}"
+  # the full restart restarts this node's cub_master and broker: nothing left pending
+  [ "$FULL_RESTART" = 1 ] && fr_existing "$h" && return 0
   [ -n "$added" ] || ! is_yes "$was" || return 0
   local detail=""
   if [ "$keep" = 1 ] && [ "$master" = yes ]; then
@@ -1165,6 +1181,8 @@ action_for() {
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
+    master_start_stalled) echo "The old master did not become active after the full restart and nothing more was started: check its HA status and logs. Do not start another node first (it would become the master); after the fix start the old master, then the others" ;;
+    confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     stale_copy_folder) echo "An earlier node with this name left replication data: remove the folder and its applied position in the database (see the manual), or use another node name. Removing the folder alone can leave the old applied position in the database" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
@@ -1270,6 +1288,22 @@ final_sync() {   # one value per ha_node_list node: the new slaves take the last
   printf '%s' "$s"
 }
 
+# service_after <host>: the [service] service= value the node gets (--service-heartbeat); empty: leave it as it is
+# (no service= line there: CUBRID's own default applies, the job does not guess it)
+service_after() {
+  local cur x out=() IFS=,
+  cur=$(kv "${NODE_INFO[$1]:-}" SERVICE)
+  [ -n "$cur" ] || return 0
+  for x in $cur; do x=${x// /}; [ -n "$x" ] && [ "$x" != heartbeat ] && out+=("$x"); done
+  [ "$SERVICE_HB" = yes ] && out+=(heartbeat)
+  printf '%s' "${out[*]}"
+}
+service_args() {   # service_args <host>: the conf_edit entry when the value changes
+  local a
+  a=$(service_after "$1")
+  [ -n "$a" ] && [ "$a" != "$(kv "${NODE_INFO[$1]:-}" SERVICE | tr -d ' ')" ] && printf '%s\n%s\n%s\n' "[service]" service "$a"
+}
+
 # ------------------------------------------------ B: promotion to HA master (single server only)
 
 st_convert_stop() {
@@ -1286,6 +1320,7 @@ st_convert_config() {
   undo_add "$no" "$L" undo_file "$CUBRID/conf/cubrid.conf" "$TAG.$no"
   args=("[common]" ha_mode on "[common]" force_remove_log_archives no)
   for s in "${SINGLES[@]}"; do args+=("[@$s]" ha_mode off); done
+  mapfile -t -O ${#args[@]} args < <(service_args "$L")
   on_node "$L" 60 0 conf_edit "$CUBRID/conf/cubrid.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "cubrid.conf: $OUT"; return 1; }
   undo_add "$no" "$L" undo_file "$CUBRID/conf/cubrid_ha.conf" "$TAG.$no"
   on_node "$L" 60 0 conf_edit "$CUBRID/conf/cubrid_ha.conf" "$TAG.$no" "[common]" ha_port_id "$HA_PORT_ID" \
@@ -1353,6 +1388,7 @@ st_new_config() {   # <no> <host> <role>
     args=("[common]" ha_mode replica)
   fi
   for x in ${N_OTHERS_REG[$h]}; do args+=("[@$x]" ha_mode off); done
+  mapfile -t -O ${#args[@]} args < <(service_args "$h")
   on_node "$h" 60 0 conf_edit "$cubrid/conf/cubrid.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "$h cubrid.conf: $OUT"; return 1; }
   # the HA settings of this server (ha_port_id, ha_apply_max_mem_size, ...) with the final lists, in the same order
   args=()
@@ -1470,8 +1506,8 @@ st_first_copylog() {   # <no> <host> <db>
 
 # ------------------------------------------------ D: HA start on the new nodes
 
-st_new_ha_start() {   # <no> <host>
-  local no=$1 h=$2 others=${N_OTHERS_UP[$2]}
+st_new_ha_start() {   # <no> <host> [bg]: bg (full restart) starts heartbeat in the background; the other
+  local no=$1 h=$2 others=${N_OTHERS_UP[$2]} bg=${3:-}   # databases run again in full_start_rest
   # the node's other running databases stop (cub_master restarts in HA mode) and run again without HA
   if [ -n "${others// /}" ]; then
     on_node "$h" 600 0 server_stop $others || { fail command_failed "$h: cubrid server stop $others failed: $(one_line "$OUT")"; return 1; }
@@ -1489,6 +1525,10 @@ st_new_ha_start() {   # <no> <host>
   on_node "$h" 60 0 exists "${dirs[@]}" || { fail command_failed "$h: cannot check ${N_HOME[$h]}"; return 1; }
   for x in "${dirs[@]}"; do [[ $OUT == *"MISSING $x"* ]] && undo_add "$no" "$h" remove "$x"; done
   undo_add "$no" "$h" ha_stop
+  if [ "$bg" = bg ]; then
+    on_node "$h" 60 0 ha_start_bg "$TAG.$no" || { fail command_failed "$h: cubrid heartbeat start could not be started: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    return 0
+  fi
   on_node "$h" 600 0 ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   if [ -n "${others// /}" ]; then
     undo_add "$no" "$h" server_stop $others
@@ -1517,11 +1557,16 @@ st_existing_config() {   # <no> <host>
   args=("[common]" ha_node_list "$(final_node_list)")
   [ -n "$(final_replica_list)" ] && args+=("[common]" ha_replica_list "$(final_replica_list)")
   [ -n "$(final_sync)" ] && args+=("[common]" ha_copy_sync_mode "$(final_sync)")
+  # full restart: the undo starts the stopped nodes again, after the files below are back (the undo log runs
+  # backwards), in the order of the old master first
+  [ "$FULL_RESTART" = 1 ] && [ "$h" = "$MASTER_HOST" ] && undo_add "$no" "$MASTER_HOST" group_start "$IDLE_SEC" "$(join_by , "${D[@]}")" $(fr_specs)
   undo_add "$no" "$h" reload
   # the names first: the reload starts log copies from the new nodes (new processes read cubrid_hosts.conf);
-  # cub_master itself keeps running on what it read when it started (restart_pending)
+  # cub_master itself keeps running on what it read when it started (restart_pending). In the full restart the new
+  # nodes do not run yet: the test asks the master (or nothing, on the master itself)
   local peer=-
-  if [ "$START_HA" = 1 ]; then peer=${NEW_HOST[0]}; elif [ "$h" != "$MASTER_HOST" ]; then peer=$MASTER_HOST; fi
+  if [ "$FULL_RESTART" = 1 ]; then [ "$h" != "$MASTER_HOST" ] && peer=$MASTER_HOST
+  elif [ "$START_HA" = 1 ]; then peer=${NEW_HOST[0]}; elif [ "$h" != "$MASTER_HOST" ]; then peer=$MASTER_HOST; fi
   hosts_step "$no" "$h" "$peer" 1 1 || return 1
   undo_add "$no" "$h" undo_file "$cubrid/conf/cubrid_ha.conf" "$TAG.$no"
   on_node "$h" 60 0 conf_edit "$cubrid/conf/cubrid_ha.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "$h cubrid_ha.conf: $OUT"; return 1; }
@@ -1530,6 +1575,8 @@ st_existing_config() {   # <no> <host>
     undo_add "$no" "$h" undo_file "$cubdb/databases.txt" "$TAG.$no"
     on_node "$h" 60 0 dbtxt_add_hosts "$TAG.$no" "$news" "${D[@]}" || { fail config_edit_failed "$h databases.txt: $OUT"; return 1; }
   fi
+  # the full restart reads the files when the node starts again
+  [ "$FULL_RESTART" = 1 ] && return 0
   on_node "$h" 300 0 reload || { fail command_failed "$h: cubrid heartbeat reload failed: $(one_line "$OUT")"; return 1; }
   # the reload result is read from heartbeat status, not from the exit code alone
   on_node "$h" 60 0 hb_status
@@ -1551,6 +1598,162 @@ st_existing_repl_start() {   # <no> <host>
     undo_add "$no" "$h" repl stop "$x"
     on_node "$h" 300 0 repl start "$x" || { fail command_failed "$h: cubrid heartbeat repl start $x failed: $(one_line "$OUT")"; return 1; }
   done
+}
+
+# ------------------------------------------------ E2: full restart (adding to a running HA group, cubrid_hosts)
+
+# Every existing node takes the new host names only when its cub_master starts again. With --confirm-full-restart
+# the job stops every node (replicas, slaves, the master last: heartbeat stop, then cubrid service stop) and starts
+# them from the old master: the old master in the background (alone it can wait for another node), the new nodes
+# right after it without waiting, then the old master has to become active, then the other existing nodes. The old
+# master is never replaced: when it does not become active the job stops there and starts nothing more (another
+# node started first would become the master, and its applylogdb lock file would keep the old master's log).
+FULL_RESTART=0 FR_NEED=0
+FR_REASONS=()
+declare -A FR_OTHERS=() FR_BROKER=() FR_MANAGER=()
+fr_existing() { [[ " $(existing_order) " == *" $1 "* ]]; }
+fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master would keep the old names
+  local e h
+  FR_NEED=0 FR_REASONS=()
+  [ "$START_HA" = 1 ] && [ "$LOCAL_STATE" != single ] || return 0
+  for e in "${RP_PLAN[@]}"; do
+    h=${e%%$'\t'*}
+    fr_existing "$h" || continue
+    [[ ${e#*$'\t'} == *hosts_added* || ${e#*$'\t'} == *use_user_hosts_changed* ]] || continue
+    FR_NEED=1; FR_REASONS+=("$e")
+  done
+  [ "$FR_NEED" = 1 ] && [ "$RESTART_LATER" = 0 ] && FULL_RESTART=1
+  # what runs besides HA on each existing node (started again after the HA start)
+  local x hadb
+  for h in $(existing_order); do
+    hadb=" $(kv "${NODE_INFO[$h]:-}" HA_DB_LIST | tr , ' ') ${D[*]} "
+    FR_OTHERS[$h]=""
+    for x in $(kv "${NODE_INFO[$h]:-}" SERVERS); do [[ $hadb == *" $x "* ]] || FR_OTHERS[$h]+="$x "; done
+    FR_BROKER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" BROKER)" = yes ] && FR_BROKER[$h]=1
+    FR_MANAGER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" MANAGER)" = yes ] && FR_MANAGER[$h]=1
+  done
+  return 0
+}
+fr_stop_order() { local a=($(existing_order)) i; for (( i=${#a[@]}-1; i>=0; i-- )); do printf '%s ' "${a[$i]}"; done; }
+fr_spec() { local o=${FR_OTHERS[$1]% }; printf '%s/%s/%s/%s' "$1" "${FR_BROKER[$1]}" "${FR_MANAGER[$1]}" "${o// /,}"; }
+fr_specs() { local h; for h in $(existing_order); do fr_spec "$h"; printf ' '; done; }
+
+# wait_active <host> <idle seconds> <db>... : 0 when every database is active there; 1 when it is not and nothing in
+# the node's heartbeat status (node states, process states) or the modes changed for <idle seconds>
+wait_active() {
+  local h=$1 idle=$2 snap last="" since db waiting=() m
+  shift 2
+  since=$(epoch)
+  while :; do
+    on_node "$h" 120 0 mode "$@"; m=$OUT
+    waiting=()
+    for db in "$@"; do [[ $m == *"$db active"* ]] || waiting+=("$db"); done
+    [ ${#waiting[@]} -eq 0 ] && return 0
+    on_node "$h" 60 0 hb_status
+    snap=$(printf '%s\n%s\n' "$m" "$OUT" | grep -E 'HA-Node Info|Node |Server |Copylogdb |Applylogdb | (active|standby|to-be-active|maintenance|unknown|idle)' | sed 's/pid [0-9]*, //')
+    if [ "$snap" != "$last" ]; then last=$snap; since=$(epoch); fi
+    if [ $(( $(epoch) - since )) -ge "$idle" ]; then
+      OUT="not active: ${waiting[*]}; nothing changed for $idle s ($(one_line "$m" | cut -c1-200))"
+      return 1
+    fi
+    [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ] && { OUT="cancelled"; return 130; }
+    sleep 3
+  done
+}
+
+# bg_result <host> <tag>: the end of a background heartbeat start (waits for it up to 300 s)
+bg_result() {
+  local h=$1 tag=$2 end=$(( $(epoch) + 300 ))
+  while :; do
+    on_node "$h" 60 0 ha_start_result "$tag"; local rc=$RC
+    [ "$OUT" = RUNNING ] || return $rc
+    [ "$(epoch)" -lt "$end" ] || { OUT="cubrid heartbeat start still runs after 300 s"; return 1; }
+    sleep 2
+  done
+}
+
+st_full_stop() {   # <no> <host>
+  local no=$1 h=$2
+  if [ -z "${JOB[full_down_at]:-}" ]; then
+    JOB[full_down_at]=$(epoch); job_write
+    log "full restart: service interruption starts (stop order: $(fr_stop_order))"
+  fi
+  on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: heartbeat stop and cubrid service stop did not stop everything: $(one_line "$OUT" | tail -c 300)"; return 1; }
+}
+
+st_full_start_master() {   # <no>
+  on_node "$MASTER_HOST" 60 0 ha_start_bg "$TAG.$1" || { fail command_failed "$MASTER_HOST: cubrid heartbeat start could not be started: $(one_line "$OUT")"; return 1; }
+}
+
+st_full_wait_master() {
+  local rc
+  wait_active "$MASTER_HOST" "$IDLE_SEC" "${D[@]}"; rc=$?
+  [ $rc = 130 ] && { fail cancelled cancelled; return 1; }
+  if [ $rc != 0 ]; then
+    fail master_start_stalled "$MASTER_HOST (the old master) did not become active: $OUT. The other existing nodes were not started, and no other node is started as the master"
+    return 1
+  fi
+  JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
+  log "full restart: $MASTER_HOST active after ${JOB[full_downtime_sec]} s"
+}
+
+st_full_start_existing() {   # <no> <host>: the old master is active
+  on_node "$2" 600 0 ha_start || { fail command_failed "$2: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+}
+
+st_full_rest() {   # <no> <host>: the end of a background start, then what ran besides HA
+  local no=$1 h=$2 i others
+  for i in "${!S_ID[@]}"; do
+    case ${S_ID[$i]} in full_start_master|full_start_new) ;; *) continue ;; esac
+    [ "${S_NODE[$i]}" = "$h" ] || continue
+    bg_result "$h" "$TAG.$((i + 1))" || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+  done
+  if fr_existing "$h"; then
+    on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" ${FR_OTHERS[$h]} \
+      || { fail command_failed "$h: starting what ran before (broker, manager, other databases) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+  else
+    others=${N_OTHERS_UP[$h]}
+    [ -n "${others// /}" ] || return 0
+    undo_add "$no" "$h" server_stop $others
+    on_node "$h" 600 0 up_rest 0 0 $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
+  fi
+}
+
+# undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/db,db; the old master first). Nodes that
+# run HA are left as they are. The old master starts first when it does not run (with the next node right after
+# it, as it may wait for one); when it does not become active nothing more is started.
+group_start() {
+  local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m o
+  IFS=, read -ra dbs <<< "$2"
+  shift 2
+  specs=("$@")
+  ha_runs() { on_node "$1" 60 0 hb_status; [[ $OUT == *"HA-Node Info"* ]]; }
+  mh=${specs[0]%%/*}
+  if ! ha_runs "$mh"; then
+    on_node "$mh" 60 0 ha_start_bg "$bgtag" || return 1
+    bgs+=("$mh")
+    for (( i=1; i<${#specs[@]}; i++ )); do
+      h=${specs[$i]%%/*}
+      ha_runs "$h" && continue
+      sleep 2
+      on_node "$h" 60 0 ha_start_bg "$bgtag" || return 1
+      bgs+=("$h")
+      break
+    done
+  fi
+  if ! wait_active "$mh" "$idle" "${dbs[@]}"; then
+    OUT="$mh (the old master) did not become active ($OUT); the other nodes were not started"
+    return 1
+  fi
+  for s in "${specs[@]}"; do
+    h=${s%%/*}
+    if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || return 1
+    elif ! ha_runs "$h"; then on_node "$h" 600 0 ha_start || return 1
+    fi
+    IFS=/ read -r _ b m o <<< "$s"
+    on_node "$h" 600 0 up_rest "$b" "$m" ${o//,/ } || return 1
+  done
+  return 0
 }
 
 # ------------------------------------------------ F: verify, cleanup
@@ -1636,7 +1839,7 @@ build_steps() {
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S12 keep_old_db "Keep the old database aside" "$h" "$db"; done; done
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S13 restore "Restore" "$h" "$db"; done; done
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S14 first_copylog "First copy of the replication log" "$h" "$db"; done; done
-  if [ "$START_HA" = 1 ]; then
+  if [ "$START_HA" = 1 ] && [ "$FULL_RESTART" = 0 ]; then
     for h in "${NEW_SLAVES[@]}"; do step_add S15 new_ha_start "Start HA on the new slave" "$h" ""; done
     for h in "${NEW_REPLICAS[@]}"; do step_add S15 new_ha_start "Start HA on the new replica" "$h" ""; done
     if [ ${#NEW_SLAVES[@]} -ge 2 ]; then
@@ -1644,7 +1847,18 @@ build_steps() {
     fi
   fi
   for h in $(existing_order); do step_add S17 existing_config "Add the new nodes to the HA settings" "$h" ""; done
-  if [ ${#NEW_SLAVES[@]} -ge 1 ]; then
+  if [ "$FULL_RESTART" = 1 ]; then
+    for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, then the CUBRID service" "$h" ""; done
+    step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
+    for h in "${NEW_HOST[@]}"; do step_add S18 full_start_new "Full restart: start HA on the new node (without waiting for the master)" "$h" ""; done
+    step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
+    for h in $(existing_order); do
+      [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the existing node" "$h" ""
+    done
+    for h in $(existing_order) "${NEW_HOST[@]}"; do
+      step_add S18 full_rest "Full restart: start the broker, manager and other databases that ran before" "$h" ""
+    done
+  elif [ ${#NEW_SLAVES[@]} -ge 1 ]; then
     for h in $(existing_order); do step_add S18 existing_repl_start "Start replication of the new slaves" "$h" ""; done
   fi
   if [ "$START_HA" = 1 ]; then
@@ -1678,6 +1892,12 @@ run_step() {   # run_step <index>
     peer_repl_start) st_peer_repl_start "$no" "$h" ;;
     existing_config) st_existing_config "$no" "$h" ;;
     existing_repl_start) st_existing_repl_start "$no" "$h" ;;
+    full_stop) st_full_stop "$no" "$h" ;;
+    full_start_master) st_full_start_master "$no" ;;
+    full_start_new) st_new_ha_start "$no" "$h" bg ;;
+    full_wait_master) st_full_wait_master ;;
+    full_start_existing) st_full_start_existing "$no" "$h" ;;
+    full_rest) st_full_rest "$no" "$h" ;;
     verify) st_verify "$no" "$h" ;;
     verify_existing) st_verify_existing ;;
     cleanup) st_cleanup ;;
@@ -1757,6 +1977,7 @@ write_changes() {   # write_changes <failed step no>
       ha_stop) kk=process pp=heartbeat dd="HA started on this node" ;;
       master_start) kk=process pp=cub_master dd="stopped (it ran before)" ;;
       reload) kk=process pp=heartbeat dd="settings reloaded into the running heartbeat" ;;
+      group_start) kk=process pp="HA group" dd="full restart: the nodes were stopped and started from the old master (undo: start the ones that do not run, the old master first)" ;;
       repl) kk=process pp="replication from ${a[1]}" dd="started" ;;
       *) kk=other pp="${a[*]}" dd=$kind ;;
     esac
@@ -1826,6 +2047,7 @@ undo_one() {   # undo_one <host> <kind> [args...] ; 0 when it is back
     ha_stop) on_node "$h" 600 0 ha_stop ;;
     master_start) on_node "$h" 120 0 master_start ;;
     reload) on_node "$h" 300 0 reload_ensure ;;
+    group_start) group_start "$@" ;;
     repl) if [ "$1" = stop ]; then on_node "$h" 300 0 repl_stop_ensure "$2"; else on_node "$h" 300 0 repl "$@"; fi ;;
     *) OUT="unknown undo $kind"; return 1 ;;
   esac
@@ -1983,6 +2205,7 @@ write_plan() {
       [ ${#OTHERS_UP[@]} -ge 1 ] && conf+=("confirm_other_db_restart")
     fi
     for h in "${NEW_HOST[@]}"; do [ -n "${N_OTHERS_UP[$h]// /}" ] && [ "$START_HA" = 1 ] && { conf+=("confirm_new_node_db_restart"); break; }; done
+    [ "$FULL_RESTART" = 1 ] && conf+=("confirm_full_restart")
     printf '"confirm_required":%s,' "$(json_arr "${conf[@]}")"
     printf '"new_node_databases":['
     first=1
@@ -2087,11 +2310,52 @@ write_plan() {
     printf '],"restart_pending":['
     first3=1
     for hv in "${RP_PLAN[@]}"; do
+      # the full restart restarts the existing nodes (cub_master and broker)
+      [ "$FULL_RESTART" = 1 ] && fr_existing "${hv%%$'\t'*}" && continue
       [ $first3 = 1 ] || printf ','; first3=0
       hn=${hv#*$'\t'}
       printf '{"host":%s,"reasons":%s}' "$(json_str "${hv%%$'\t'*}")" "$(json_arr ${hn//,/ })"
     done
     printf ']'
+    # full restart: needed when an existing node's cub_master would keep the old names; chosen unless --restart-later
+    printf ',"full_restart":{"needed":%s,"chosen":%s,"reasons":[' "$([ "$FR_NEED" = 1 ] && echo true || echo false)" \
+      "$([ "$FULL_RESTART" = 1 ] && echo true || echo false)"
+    first3=1
+    for hv in "${FR_REASONS[@]}"; do
+      [ $first3 = 1 ] || printf ','; first3=0
+      hn=${hv#*$'\t'}
+      printf '{"host":%s,"reasons":%s}' "$(json_str "${hv%%$'\t'*}")" "$(json_arr ${hn//,/ })"
+    done
+    local so=() sa=() x
+    if [ "$FR_NEED" = 1 ]; then
+      read -ra so <<< "$(fr_stop_order)"
+      sa=("$MASTER_HOST" "${NEW_HOST[@]}")
+      for x in $(existing_order); do [ "$x" = "$MASTER_HOST" ] || sa+=("$x"); done
+    fi
+    printf '],"stop_order":%s,"start_order":%s,"master_active_idle_sec":%s,"nodes":[' "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")" "$IDLE_SEC"
+    first3=1
+    if [ "$FR_NEED" = 1 ]; then
+      for x in $(existing_order); do
+        [ $first3 = 1 ] || printf ','; first3=0
+        printf '{"host":%s,"broker":%s,"manager":%s,"other_databases":%s}' "$(json_str "$x")" \
+          "$([ "${FR_BROKER[$x]}" = 1 ] && echo true || echo false)" "$([ "${FR_MANAGER[$x]}" = 1 ] && echo true || echo false)" \
+          "$(json_arr ${FR_OTHERS[$x]})"
+      done
+    fi
+    printf ']}'
+    # cubrid.conf [service] service= of every node; "after" for the nodes the job sets up (--service-heartbeat)
+    printf ',"service_heartbeat":{"setting":%s,"nodes":[' "$(json_str "$SERVICE_HB")"
+    first3=1
+    for x in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+      [ $first3 = 1 ] || printf ','; first3=0
+      local cur after
+      cur=$(kv "${NODE_INFO[$x]:-}" SERVICE); after=$cur
+      if [[ " ${NEW_HOST[*]} " == *" $x "* ]] || { [ "$x" = "$L" ] && [ "$LOCAL_STATE" = single ]; }; then
+        after=$(service_after "$x"); after=${after:-$cur}
+      fi
+      printf '{"host":%s,"service":%s,"after":%s}' "$(json_str "$x")" "$(json_str "$cur")" "$(json_str "$after")"
+    done
+    printf ']}'
     printf ',"warnings":%s,"steps":[' "$(json_arr "${WARN[@]}")"
     for i in "${!S_ID[@]}"; do
       [ "$i" = 0 ] || printf ','
@@ -2222,6 +2486,16 @@ for i in "${!S_ID[@]}"; do
 done
 name_check
 archive_check
+fr_decide
+if [ "$FULL_RESTART" = 1 ]; then
+  # the step list with the full restart; the checks done so far keep their states (the same first steps)
+  ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
+  build_steps
+  for i in "${!ki[@]}"; do
+    case ${ki[$i]} in precheck|node_check|preflight) S_STATE[$i]=${ks[$i]}; S_DETAIL[$i]=${kd[$i]} ;; esac
+  done
+  steps_write
+fi
 write_plan
 if [ -n "$NAME_FAIL_CODE" ]; then
   # the plan holds the name table, so the screen shows what is missing
@@ -2242,6 +2516,13 @@ if [ "$START_HA" = 1 ] && [ "$CONFIRM_NEWDB" != 1 ]; then
       JOB[error]=confirm_new_node_db_restart; JOB[message]="$h: also restart (staying single): ${N_OTHERS_UP[$h]}"; finish fail
     fi
   done
+fi
+
+if [ "$FULL_RESTART" = 1 ] && [ "$CONFIRM_FULL" != 1 ]; then
+  JOB[error]=confirm_full_restart
+  JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order); start: $MASTER_HOST, the new nodes, then the others)"
+  JOB[error_action]=$(action_for confirm_full_restart)
+  finish fail
 fi
 
 failed_at=-1
@@ -2293,7 +2574,8 @@ if [ "$failed_at" -lt 0 ]; then
 fi
 
 JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; job_write
-if [ "$AUTO_ROLLBACK" = 0 ]; then
+# the old master did not become active: nothing is undone on top of it (the undo would start the other nodes)
+if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ]; then
   # stop where it failed: report the step, the cause and everything changed so far; undo only on request
   report_stop "$failed_at"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
