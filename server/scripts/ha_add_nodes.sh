@@ -1676,7 +1676,7 @@ st_full_stop() {   # <no> <host>
   local no=$1 h=$2
   if [ -z "${JOB[full_down_at]:-}" ]; then
     JOB[full_down_at]=$(epoch); job_write
-    log "full restart: service interruption starts (stop order: $(fr_stop_order))"
+    log "full restart: service interruption starts (stop order: $(fr_stop_order | sed "s/ $//"))"
   fi
   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: heartbeat stop and cubrid service stop did not stop everything: $(one_line "$OUT" | tail -c 300)"; return 1; }
 }
@@ -2520,7 +2520,7 @@ fi
 
 if [ "$FULL_RESTART" = 1 ] && [ "$CONFIRM_FULL" != 1 ]; then
   JOB[error]=confirm_full_restart
-  JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order); start: $MASTER_HOST, the new nodes, then the others)"
+  JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, the new nodes, then the others)"
   JOB[error_action]=$(action_for confirm_full_restart)
   finish fail
 fi
