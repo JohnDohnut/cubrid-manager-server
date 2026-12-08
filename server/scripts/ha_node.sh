@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261208.1
+SCRIPT_VERSION=5.0.0-20261208.2
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -509,13 +509,23 @@ node_ha_start_result() {
   [ "$rc" = 0 ] && [[ $out != *": fail"* ]]
 }
 
+# manager_start: cubrid manager start from the account's home folder. The manager keeps the folder it starts in,
+# and the caller's may be / or a job folder (the job runs in the folder of the manager that started it); started
+# in /, dbmtuserlogin fails (a csql notice goes to stderr and the manager takes it as an error)
+node_manager_start() (
+  local d=${HOME:-}
+  [ -n "$d" ] && [ -d "$d" ] || d=$(getent passwd "$(id -un)" | cut -d: -f6)
+  [ -n "$d" ] && cd "$d" || { echo "cannot go to the home folder of $(id -un) (${d:-none})"; exit 1; }
+  node_detached cubrid manager start
+)
+
 # up_rest <broker 0|1> <manager 0|1> [<db>...] : after the HA start, what ran before the stop besides HA
 node_up_rest() {
   local b=$1 m=$2 rc=0
   shift 2
   if [ $# -gt 0 ]; then node_server_ensure "$@" || rc=1; fi
   if [ "$b" = 1 ] && ! own_proc_running cub_broker; then node_detached cubrid broker start || rc=1; fi
-  if [ "$m" = 1 ] && ! own_proc_running cub_manager; then node_detached cubrid manager start || rc=1; fi
+  if [ "$m" = 1 ] && ! own_proc_running cub_manager; then node_manager_start || rc=1; fi
   return $rc
 }
 

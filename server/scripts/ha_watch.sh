@@ -34,7 +34,11 @@ manager_back() {
     case " $c" in " cub_manager "*|*"/cub_manager "*) rm -f "$jd/manager_restart"; return 0 ;; esac
   done
   echo "ha_watch.sh: the script ended without starting the manager again: cubrid manager start" >> "$jd/log"
-  if setsid "$CUBRID/bin/cubrid" manager start </dev/null >> "$jd/log" 2>&1; then rm -f "$jd/manager_restart"; fi
+  # from the account's home folder, not this shell's (the manager keeps it; started in /, dbmtuserlogin fails)
+  local d=${HOME:-}
+  [ -n "$d" ] && [ -d "$d" ] || d=$(getent passwd "$(id -un)" | cut -d: -f6)
+  [ -n "$d" ] && [ -d "$d" ] || { echo "ha_watch.sh: no home folder of $(id -un): the manager was not started" >> "$jd/log"; return 0; }
+  if (cd "$d" && setsid "$CUBRID/bin/cubrid" manager start </dev/null >> "$jd/log" 2>&1); then rm -f "$jd/manager_restart"; fi
   return 0
 }
 
