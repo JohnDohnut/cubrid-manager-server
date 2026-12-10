@@ -22,6 +22,28 @@
 # the manager runs this file from fd 4 (the descriptor it hashed): not passed on
 exec 4<&- 2>/dev/null
 
+# mark_interrupted <script arguments>: the script ended without its last state (killed): the job file says so, with
+# the error and what to do, instead of status=running (the lock stays held until the job is rolled back)
+mark_interrupted() {
+  local a prev="" jd="" f st step
+  for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
+  f="$jd/job"
+  [ -n "$jd" ] && [ -f "$f" ] || return 0
+  st=$(sed -n 's/^status=//p' "$f" | head -1)
+  [ "$st" = running ] || return 0
+  step=$(sed -n 's/^step_no=//p' "$f" | head -1)
+  awk -v now="$(date +%s)" -v step="${step:-?}" '
+    /^(status|phase|error|message|error_action|ended_at|detail)=/ { next }
+    { print }
+    END {
+      print "status=interrupted"; print "phase=done"; print "error=interrupted"; print "ended_at=" now; print "detail="
+      print "message=the job stopped without finishing (killed) during step " step "; what it changed so far stays until it is rolled back"
+      print "error_action=Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node"
+    }' "$f" > "$f.tmp.watch" && mv -f "$f.tmp.watch" "$f"
+  echo "ha_watch.sh: the script ended without its last state: job marked interrupted" >> "$jd/log"
+  return 0
+}
+
 main() {
   local cfg="" cp="" pid h
   while [ $# -gt 0 ]; do
@@ -41,6 +63,7 @@ main() {
   exec 3<&-
   # the handler makes wait return early: wait again until the script is gone
   while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
+  mark_interrupted "$@"
   # the node blocks only (not patterns such as the common "Host *")
   for h in $(awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "$cfg"); do
     timeout 10 ssh -F "$cfg" -O exit "$h" </dev/null >/dev/null 2>&1

@@ -611,7 +611,7 @@ namespace
 	    return false;
 	  }
 	std::map<string, string> job = key_values (state_of (jobs_root () + "/" + uuid, "job"));
-	if (job["status"] == "running" && job["action"] != "plan" && job["action"] != "cleanup")
+	if ((job["status"] == "running" || job["status"] == "interrupted") && job["action"] != "plan" && job["action"] != "cleanup")
 	  {
 	    *why = "job " + uuid + " stopped without finishing (interrupted); roll it back first";
 	    return true;
@@ -1377,6 +1377,7 @@ namespace
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
       { "ssh_failed", "See the message and the node's sshd log." },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
+      { "interrupted", "Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node." },
     };
     for (auto &row : table)
       {
@@ -3302,6 +3303,23 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   if (status == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
     {
       status = "interrupted";	/* the script is gone without finishing: `rollback` can undo what it did */
+      /* the watcher marks the job file; when it is gone too (killed, a reboot), this does */
+      job["status"] = status;
+      job["phase"] = "done";
+      job["error"] = "interrupted";
+      job["message"] = "the job stopped without finishing (killed) during step " + job["step_no"]
+	+ "; what it changed so far stays until it is rolled back";
+      job["error_action"] = action_of ("interrupted");
+      job["ended_at"] = std::to_string ((long) time (NULL));
+      string text;
+      for (const auto &kv : job)
+	{
+	  text += kv.first + "=" + kv.second + "\n";
+	}
+      if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
+	{
+	  unlink ((dir + "/job.tmp.status").c_str ());
+	}
     }
   if (status != "running")
     {

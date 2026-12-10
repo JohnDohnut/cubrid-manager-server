@@ -215,8 +215,8 @@ lock_in_use() {   # 0 when another job holds the lock
       [ "$(proc_start "$p")" = "$t" ] && return 0
       [[ $u =~ ^[0-9a-f]+$ ]] || return 1
       st=$(sed -n 's/^status=//p; s/^action=/action /p' "${JOB_DIR%/*}/$u/job" 2>/dev/null | tr '\n' ' ')
-      # a plan changes nothing: it does not hold the lock after it died
-      [[ " $st " == *" running "* ]] && [[ " $st " != *" action plan "* ]] && [[ " $st " != *" action cleanup "* ]] ;;
+      # a plan changes nothing: it does not hold the lock after it died (interrupted: marked by ha_watch.sh)
+      [[ " $st " == *" running "* || " $st " == *" interrupted "* ]] && [[ " $st " != *" action plan "* ]] && [[ " $st " != *" action cleanup "* ]] ;;
     blocked) return 0 ;;
     starting) [ $(( $(epoch) - p )) -lt 60 ] ;;
     *) return 1 ;;
@@ -341,6 +341,8 @@ on_node() {
   NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0
   call=$(mktemp "$JOB_DIR/call.XXXXXX")
   write_call "$call" "$@"
+  # the command in flight: a rollback of a job that was killed reads it (it may still run on the node)
+  printf '%s\n' "$host $*" > "$JOB_DIR/inflight"
   local in=$call
   if [ -n "$FEED_DATA" ]; then
     # the call and then the data, through a FIFO so ssh (or bash) stays the direct child that run_bg stops
@@ -365,7 +367,7 @@ on_node() {
     RUN_IN=$in run_bg "$limit" "$intr" ssh -F "$SSH_CONFIG" -T "$host" "${N_CUBRID[$host]}/share/cms/ha_node.sh"
   fi
   if [ -n "$feeder" ]; then kill_tree "$feeder"; wait "$feeder" 2>/dev/null; fi
-  rm -f "$call" "$fifo"
+  rm -f "$call" "$fifo" "$JOB_DIR/inflight"
   FEED_DATA="" FEED_FROM=0
   if [ -n "$not_sent" ]; then
     # nothing was sent: the command did not start there
@@ -2508,7 +2510,8 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at) JOB[${kvl%%=*}]=${kvl#*=} ;; esac
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at) JOB[${kvl%%=*}]=${kvl#*=} ;;
+      status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
 fi
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
@@ -2552,6 +2555,19 @@ if [ "$ACTION" = rollback ]; then
   fi
   for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do NODE_LOCAL[$h]=0; done
   NODE_LOCAL[$L]=1
+  # a job that was killed (interrupted): the command it had in flight may still run there. Like a lost connection,
+  # that node is checked (busy) before its first undo, and the rollback is blocked while the command runs
+  if [ "${PREV_STATUS:-}" = interrupted ] || [ "${PREV_STATUS:-}" = running ]; then
+    if [ -s "$JOB_DIR/inflight" ]; then
+      read -r ih ia irest < "$JOB_DIR/inflight"
+      if [ -n "${ih:-}" ] && may_still_run "$ia"; then
+        [[ " ${JOB[lost_nodes]:-} " == *" $ih "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$ih"
+        JOB[lost_actions]+="$ih $ia${irest:+ $irest};"
+        log "the job was interrupted while $ih ran $ia: checked there before its undo"
+      fi
+      rm -f "$JOB_DIR/inflight"
+    fi
+  fi
   RB_NOTE=""
   rollback_all; rb=$?
   # the name files are back as the running cub_masters read them
