@@ -116,6 +116,8 @@ ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
+ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
+is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300 MODE=add CONFIRM_NODE=0 CHANGED_ARG=()
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
@@ -130,6 +132,7 @@ while [ $# -gt 0 ]; do
     --confirm-new-node-db-restart) CONFIRM_NEWDB=1; shift ;;
     --new) NEW_SPEC+=("$2"); shift 2 ;;
     --existing) EXIST_SPEC+=("$2"); shift 2 ;;
+    --abandon-node) ABANDON+=("$2"); shift 2 ;;
     --repl-log-home) REPL_HOME=$2; shift 2 ;;
     --backup-path) BK_PATH=$2; shift 2 ;;
     --remote-backup-path) RBK_PATH=$2; shift 2 ;;
@@ -1907,6 +1910,7 @@ rb_check_ha() {
   local h i bad=""
   [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
   for h in "${EX_HOST[@]}" $( [ "${JOB[case]:-0}" = 1 ] || [ "${JOB[case]:-0}" = 2 ] || echo "$L"); do
+    is_abandoned "$h" && continue
     for i in $(seq 1 12); do ha_live "$h" && break; sleep 5; done
     if ! ha_live "$h"; then
       bad+="${bad:+; }$h: HA does not run after the rollback ($HA_LIVE_NOTE)"
@@ -1928,7 +1932,9 @@ group_start() {
   local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o
   IFS=, read -ra dbs <<< "$2"
   shift 2
-  specs=("$@")
+  specs=()
+  for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
+  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (start it by hand from the node that has the newest data)"; return 1; fi
   # skipped only when the status surely shows no HA there; no answer stops it anyway (down is idempotent)
   ha_surely_off() { on_node "$1" 60 0 hb_status; [ "$RC" = 0 ] && [[ $OUT != *"HA-Node Info"* ]]; }
   mh=${specs[0]%%/*}
@@ -2802,6 +2808,11 @@ rollback_all() {
     fi
     local IFS_SAVE=$IFS
     IFS=$'\t'; read -ra a <<< "$args"; IFS=$IFS_SAVE
+    if is_abandoned "$h"; then
+      JOB[abandoned_actions]+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) abandoned "$h: not undone (the node was abandoned)"; fi
+      continue
+    fi
     if [ -n "${dead[$h]:-}" ]; then
       unrestored+="$h $kind ${args//$'\t'/ };"
       if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$h: not tried (${dead[$h]})"; fi
@@ -3221,7 +3232,7 @@ if [ "$ACTION" = rollback ]; then
   if [ "${PREV_STATUS:-}" = interrupted ] || [ "${PREV_STATUS:-}" = running ]; then
     if [ -s "$JOB_DIR/inflight" ]; then
       read -r ih ia irest < "$JOB_DIR/inflight"
-      if [ -n "${ih:-}" ] && may_still_run "$ia"; then
+      if [ -n "${ih:-}" ] && ! is_abandoned "$ih" && may_still_run "$ia"; then
         [[ " ${JOB[lost_nodes]:-} " == *" $ih "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$ih"
         JOB[lost_actions]+="$ih $ia${irest:+ $irest};"
         log "the job was interrupted while $ih ran $ia: checked there before its undo"
@@ -3229,8 +3240,19 @@ if [ "$ACTION" = rollback ]; then
       rm -f "$JOB_DIR/inflight"
     fi
   fi
+  if [ ${#ABANDON[@]} -gt 0 ]; then
+    JOB[abandoned_nodes]="${ABANDON[*]}"
+    # lost-node checks of an abandoned node are dropped (nothing can be asked there)
+    ln="" en=""
+    for x in ${JOB[lost_nodes]:-}; do is_abandoned "$x" || ln+="${ln:+ }$x"; done
+    IFS=';' read -ra e2 <<< "${JOB[lost_actions]:-}"
+    for x in "${e2[@]}"; do [ -n "$x" ] && ! is_abandoned "${x%% *}" && en+="$x;"; done
+    JOB[lost_nodes]=$ln JOB[lost_actions]=$en
+    log "rollback without ${ABANDON[*]} (abandoned by the user): their undo lines are left"
+  fi
   RB_NOTE=""
   rollback_all; rb=$?
+  [ -n "${JOB[abandoned_actions]:-}" ] && JOB[message]="rolled back without ${ABANDON[*]}: what was left there is listed in abandoned"
   # the name files are back as the running cub_masters read them
   if [ $rb = 0 ]; then
     rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; finish rolled_back; }

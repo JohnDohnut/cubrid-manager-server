@@ -3167,6 +3167,44 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	      args.push_back (line);
 	    }
 	}
+      /* rollback without nodes that are gone for good (confirmed by the user): their undo lines are left, listed as
+         abandoned; no login is made to them */
+      const Json::Value &ab = request["abandon_nodes"];
+      if (!ab.isNull () && (action != "rollback" || !ab.isArray ()))
+	{
+	  return give_up ("invalid abandon_nodes (an array of node names, with action rollback)");
+	}
+      for (Json::UInt i = 0; ab.isArray () && i < ab.size (); i++)
+	{
+	  string h = ab[i].isString () ? ab[i].asString () : "";
+	  bool known = false;
+	  for (const string &a : args)
+	    {
+	      /* --new role:host:port:user / --existing host:port:user, saved one per line */
+	      vector<string> f = split (a, ':');
+	      known = known || (f.size () == 4 && f[1] == h) || (f.size () == 3 && f[0] == h);
+	    }
+	  if (!valid_name (h) || !known)
+	    {
+	      return give_up ("invalid abandon_nodes: " + h + " is not a node of job " + uuid);
+	    }
+	  args.insert (args.end (), { "--abandon-node", h });
+	  for (vector<node_in> *v : { &news, &olds, &all })
+	    {
+	      for (size_t k = 0; k < v->size (); )
+		{
+		  if ((*v)[k].host == h)
+		    {
+		      wipe ((*v)[k].pw);
+		      v->erase (v->begin () + k);
+		    }
+		  else
+		    {
+		      k++;
+		    }
+		}
+	    }
+	}
       if (action == "cleanup")
 	{
 	  if (job["status"] != "success")
@@ -3483,6 +3521,30 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	}
     }
   response["unrestored"] = unrestored;
+  /* a rollback without nodes gone for good: those nodes, and what was left undone on them */
+  Json::Value abandoned (Json::arrayValue), abandoned_nodes (Json::arrayValue);
+  for (const string &u : split (job["abandoned_actions"], ';'))
+    {
+      std::istringstream us (u);
+      string node, kind, path;
+      us >> node >> kind;
+      std::getline (us, path);
+      if (!node.empty ())
+	{
+	  Json::Value e;
+	  e["node"] = node;
+	  e["kind"] = kind;
+	  e["path"] = trim (path);
+	  abandoned.append (e);
+	}
+    }
+  std::istringstream an (job["abandoned_nodes"]);
+  for (string x; an >> x; )
+    {
+      abandoned_nodes.append (x);
+    }
+  response["abandoned"] = abandoned;
+  response["abandoned_nodes"] = abandoned_nodes;
 
   /* what the preflight (S3) found, one entry per node and path */
   Json::Value pf (Json::arrayValue);
