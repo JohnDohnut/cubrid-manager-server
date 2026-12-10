@@ -25,7 +25,8 @@
 #     --confirm-new-node-db-restart   other databases running on a new node restart (they stay single)
 #     --new <slave|replica>:<host>:<port>:<user>[:<fingerprint>]       a new node; repeat
 #     --existing <host>:<port>:<user>[:<fingerprint>]                  an existing node of the group; repeat
-#     --repl-log-home <path>          new nodes' replication log folder (default: their $CUBRID_DATABASES)
+#     --repl-log-home <path>          new nodes' replication log folder (default: this server's ha_copy_log_base, or
+#                                     $CUBRID_DATABASES; it has to be the same as this server's)
 #     --backup-path <path>            the backup goes under <path>/ha_add_nodes_backup (default <path>: $CUBRID_DATABASES)
 #     --remote-backup-path <path>     the same on the new nodes (default: their $CUBRID_DATABASES)
 #     --ha-group <name> --ha-port-id <port>   (single server) HA group name (default cubrid) and port (59901)
@@ -665,6 +666,7 @@ check_ha_values() {
 
 declare -A N_CUBDB=() N_HOME=() N_MASTER=() N_COPYBASE=() N_OTHERS_UP=() N_OTHERS_REG=() NV=() NLG=() NLOB=()
 ENV_DIFF=() HA_DIFF=()   # "host<TAB>key<TAB>its value<TAB>this server's value" (warnings, plan env_diffs / ha_param_diffs)
+ENV_MISMATCH=()          # the same form: account and paths that differ from this server (refusal, plan env_mismatch)
 declare -A DB_BYTES=()   # the size of each database's volume folder (an upper bound of its backup)
 declare -A DB_EST=()     # its permanent data pages in use (spacedb): closer, a backup is often smaller still
 ARV_CHECK=()   # "db<TAB>force<TAB>max<TAB>count<TAB>per hour<TAB>window s<TAB>status<TAB>message" (plan archive_check)
@@ -725,6 +727,37 @@ compare_env() {
     ENV_DIFF+=("$h"$'\t'"$key"$'\t'"$theirs"$'\t'"$mine")
     WARN+=("$h: $key differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})")
   done
+}
+
+# env_match <host> <its ha_copy_log_base>: every node runs with the same account and paths as this server (the manual's
+# HA setup; nodes with another account or home are not supported): the account, $CUBRID, $CUBRID_DATABASES, $HOME and
+# the replication log folder (ha_copy_log_base as it takes effect: an unset one is $CUBRID_DATABASES; a new node's is
+# what the job writes). Differences are collected (ENV_MISMATCH); the checks refuse them all at once after S2.
+env_match() {
+  local h=$1 k mine theirs
+  local -A here=([account]="$(kv "${NODE_INFO[$L]}" ACCOUNT)" ['$CUBRID']="$(kv "${NODE_INFO[$L]}" CUBRID)"
+    ['$CUBRID_DATABASES']="$(kv "${NODE_INFO[$L]}" CUBRID_DATABASES)" ['$HOME']="$(kv "${NODE_INFO[$L]}" HOME_DIR)"
+    [ha_copy_log_base]="${N_COPYBASE[$L]}")
+  local -A there=([account]="$(kv "${NODE_INFO[$h]}" ACCOUNT)" ['$CUBRID']="$(kv "${NODE_INFO[$h]}" CUBRID)"
+    ['$CUBRID_DATABASES']="$(kv "${NODE_INFO[$h]}" CUBRID_DATABASES)" ['$HOME']="$(kv "${NODE_INFO[$h]}" HOME_DIR)"
+    [ha_copy_log_base]="$2")
+  for k in account '$CUBRID' '$CUBRID_DATABASES' '$HOME' ha_copy_log_base; do
+    mine=${here[$k]%/} theirs=${there[$k]%/}
+    [ "$mine" = "$theirs" ] && continue
+    ENV_MISMATCH+=("$h"$'\t'"$k"$'\t'"$theirs"$'\t'"$mine")
+  done
+}
+
+# env_mismatch_msg [<host>]: one message for every difference, node by node (or of one node)
+env_mismatch_msg() {
+  local r h k v lv last="" out=""
+  for r in "${ENV_MISMATCH[@]}"; do
+    h=${r%%$'\t'*}; r=${r#*$'\t'}; k=${r%%$'\t'*}; r=${r#*$'\t'}; v=${r%%$'\t'*}; lv=${r#*$'\t'}
+    [ -z "${1:-}" ] || [ "$h" = "$1" ] || continue
+    if [ "$h" != "$last" ]; then out+="${out:+; }$h: "; last=$h; else out+=", "; fi
+    out+="$k differs from this server (there: ${v:-not set}, here: ${lv:-not set})"
+  done
+  printf '%s; every node needs the same account and paths as this server' "$out"
 }
 
 # compare_ha_params <host>: an existing node's cubrid_ha.conf against this server's. The manual asks every HA
@@ -1056,6 +1089,11 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   N_MASTER[$h]=$(kv "$OUT" CUB_MASTER)
   compare_env "$h"
   [ "$kind" = existing ] && compare_ha_params "$h"
+  # the replication log folder as it takes effect there: an existing node's setting (unset: $CUBRID_DATABASES), the
+  # one the job writes on a new node (--repl-log-home, or this server's)
+  local cb
+  if [ "$kind" = existing ]; then cb=$(kv "$OUT" HA_COPY_LOG_BASE); cb=${cb:-${N_CUBDB[$h]}}; else cb=${REPL_HOME:-${N_COPYBASE[$L]}}; fi
+  env_match "$h" "$cb"
   local servers
   servers=$(kv "$OUT" SERVERS)
   # with cubrid_hosts the names come from the job's table (name_check), so a name the OS does not know is no refusal
@@ -1095,7 +1133,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     for x in $servers; do [[ " ${D[*]} " == *" $x "* ]] || N_OTHERS_UP[$h]+="$x "; done
     for x in $(kv "${NODE_INFO[$h]}" DBTXT); do [[ " ${D[*]} " == *" $x "* ]] || reg+="$x "; done
     N_OTHERS_REG[$h]=$reg
-    N_HOME[$h]=${REPL_HOME:-${N_CUBDB[$h]}}
+    N_HOME[$h]=${REPL_HOME:-${N_COPYBASE[$L]}}
     N_COPYBASE[$h]=${N_HOME[$h]}
     # restoreslave -s slave|replica keeps the source's applied position of the master's log only when its
     # copied_log_path is the new node's <real path of the log copy folder>/<db>_<master>; any other path deletes it
@@ -1174,6 +1212,7 @@ action_for() {
     command_failed) echo "See the command and its message on the node" ;;
     transfer_failed) echo "Check the network and the room on the receiving node" ;;
     precheck_failed) echo "See the message" ;;
+    node_env_mismatch) echo "Run CUBRID on every node with the same account, \$CUBRID, \$CUBRID_DATABASES, \$HOME and replication log folder (ha_copy_log_base) as this server; nodes that differ are not supported" ;;
     no_room) echo "Make room on that node or give another folder (backup_path / remote_backup_path)" ;;
     not_writable) echo "Give the account write permission there or another folder" ;;
     no_response) echo "Check on the node whether the command still runs" ;;
@@ -2284,7 +2323,8 @@ write_plan() {
       [ "${NEW_ROLE[$i]}" = replica ] && c=$(( nn * k ))
       printf ',{"host":%s,"copylogdb":%s,"applylogdb":%s}' "$(json_str "${NEW_HOST[$i]}")" "$c" "$c"
     done
-    printf '],"env_diffs":%s,"ha_param_diffs":%s' "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")"
+    printf '],"env_diffs":%s,"ha_param_diffs":%s,"env_mismatch":%s' "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")" \
+      "$(diff_json "${ENV_MISMATCH[@]}")"
     printf ',"archive_check":{"master":%s,"databases":[' "$(json_str "$MASTER_HOST")"
     local r f8 first2=1
     for r in "${ARV_CHECK[@]}"; do
@@ -2486,8 +2526,11 @@ S_STATE[0]=done
 steps_write
 JOB[case]=$CASE_NO; JOB[db_names]="${D[*]}"; job_write
 # the node checks (plan: only these, nothing changes)
+ENV_FAIL_MSG=""
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in node_check|preflight) ;; *) continue ;; esac
+  # account or paths differ (S2): the preflights are not tried; the plan lists every difference, then the refusal
+  if [ "${S_ID[$i]}" = preflight ] && [ ${#ENV_MISMATCH[@]} -gt 0 ]; then break; fi
   step_set "$i" running
   if run_step "$i"; then
     step_set "$i" done
@@ -2499,6 +2542,13 @@ for i in "${!S_ID[@]}"; do
     JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail
   fi
 done
+if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
+  ENV_FAIL_MSG=$(env_mismatch_msg)
+  for r in "${ENV_MISMATCH[@]}"; do
+    h=${r%%$'\t'*}
+    nc_set "$h" node_env_mismatch "$(env_mismatch_msg "$h")"
+  done
+fi
 name_check
 archive_check
 fr_decide
@@ -2512,6 +2562,9 @@ if [ "$FULL_RESTART" = 1 ]; then
   steps_write
 fi
 write_plan
+if [ -n "$ENV_FAIL_MSG" ]; then
+  JOB[error]=node_env_mismatch; JOB[message]=$ENV_FAIL_MSG; JOB[error_action]=$(action_for node_env_mismatch); finish fail
+fi
 if [ -n "$NAME_FAIL_CODE" ]; then
   # the plan holds the name table, so the screen shows what is missing
   JOB[error]=$NAME_FAIL_CODE; JOB[message]=$NAME_FAIL_MSG; JOB[error_action]=$(action_for "$NAME_FAIL_CODE"); finish fail

@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.1
+SCRIPT_VERSION=5.0.0-20261210.2
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -187,6 +187,8 @@ node_info() {
   echo "LOGIN_SHELL=$sh_"
   echo "CUBRID=${CUBRID:-}"
   echo "CUBRID_DATABASES=${CUBRID_DATABASES:-}"
+  echo "ACCOUNT=$(id -un)"
+  echo "HOME_DIR=${HOME:-}"
   rel=$("$CUBRID/bin/cubrid_rel" 2>/dev/null </dev/null | grep -m1 CUBRID)
   echo "REL=$rel"
   echo "VERSION=$(printf '%s' "$rel" | sed -n 's/.*(\([0-9][0-9.]*\)[-)].*/\1/p')"
