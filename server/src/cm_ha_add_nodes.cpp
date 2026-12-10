@@ -3412,6 +3412,12 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["message"] = job["message"];
   response["error_action"] = job["error_action"].empty () ? action_of (job["error"]) : job["error_action"];
   response["detail"] = job["detail"];
+  if (status == "rollback_blocked")
+    {
+      /* the command that may still run, and its node: the rollback is tried again after it ended there */
+      response["blocked_node"] = job["blocked_node"];
+      response["blocked_command"] = job["blocked_command"];
+    }
   response["started_at"] = atoi (job["started_at"].c_str ());
   response["ended_at"] = atoi (job["ended_at"].c_str ());
   if (!job["downtime_sec"].empty ())

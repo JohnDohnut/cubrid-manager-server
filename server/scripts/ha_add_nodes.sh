@@ -2213,7 +2213,7 @@ lsa_ge() {
 #   Required and Final LSA and that log end, and the copy has reached it, there is nothing to apply.
 # - It passes only after the pids stayed the same for REPL_STABLE_SEC.
 # The values go to repl_checks (status replication_checks; basis applied_lsa or no_replication_records).
-REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20
+REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20 RB_BLOCK_NODE="" RB_BLOCK_CMD=""
 repl_put() {   # <host> <db> <verified yes|no> <message> [<basis>], from the last repl_info output
   REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$OUT" MASTER_EOF)"$'\t'"$(kv "$OUT" COPIED_APPEND)"$'\t'"$(kv "$OUT" APPLIED_FINAL)"$'\t'"$(kv "$OUT" COPY_DELAY)"$'\t'"$(kv "$OUT" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA"$'\t'"${5:-}")
   printf '%s\n' "${REPL_LINES[@]}" > "$JOB_DIR/repl_checks.tmp" && mv -f "$JOB_DIR/repl_checks.tmp" "$JOB_DIR/repl_checks"
@@ -2645,6 +2645,7 @@ rollback_all() {
       else
         blocked=1; dead[$h]="$BUSY_NOTE"
         RB_NOTE="undoing stopped on $h: $BUSY_NOTE"
+        RB_BLOCK_NODE=$h RB_BLOCK_CMD=${BUSY_NOTE#* still runs there: }
         unrestored+="$h $kind ${args//$'\t'/ };"
         if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$h: not tried ($BUSY_NOTE)"; fi
         continue
@@ -2662,6 +2663,7 @@ rollback_all() {
       if [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
         blocked=1; dead[$h]="no answer to an earlier undo"
         RB_NOTE="undoing stopped on $h: $kind did not finish in time or the connection broke"
+        RB_BLOCK_NODE=$h RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}"
       elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"
       else
         # the undo forms are idempotent: a stop that fails means something still runs there, and the node's later
@@ -2910,6 +2912,12 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
 }
 
 finish() {   # finish <status>
+  if [ "$1" = rollback_blocked ]; then
+    # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
+    local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-${LAST_ACTION#* } ${LAST_ARGS}}
+    JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200)
+    JOB[error_action]="A command may still run on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then"
+  fi
   JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
   job_write
   # rollback_blocked keeps the lock (a command may still run on a node) until this job is rolled back

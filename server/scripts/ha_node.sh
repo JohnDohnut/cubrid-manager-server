@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.6
+SCRIPT_VERSION=5.0.0-20261210.7
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -563,7 +563,8 @@ node_repl_info() {
     sec == "copydelay" && k == "Delayed log page count" { print "COPY_DELAY=" v }
     sec == "applydelay" && k == "Delayed log page count" { print "APPLY_DELAY=" v }'
   # the first error line, when a part failed
-  printf '%s\n' "$out" | grep -m1 -iE "error|fail|cannot|unable" | sed 's/^/NOTE=/' | cut -c1-300
+  # an error line, not a value line such as "Fail count                     : 0" ("<label> : <value>")
+  printf '%s\n' "$out" | awk 'index($0, " : ") == 0 && tolower($0) ~ /error|fail|cannot|unable/ { print "NOTE=" substr($0, 1, 300); exit }'
   return 0
 }
 
