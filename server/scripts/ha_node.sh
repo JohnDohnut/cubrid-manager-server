@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.3
+SCRIPT_VERSION=5.0.0-20261210.4
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -56,6 +56,9 @@ node_env_bootstrap() {
   fi
   [ -n "${CUBRID:-}" ] || { echo "CUBRID is not set for this account"; return 1; }
   [ "$(readlink -f "$CUBRID")" = "$HERE_CUBRID" ] || { echo "CUBRID=$CUBRID is not the installation of this script ($HERE_CUBRID)"; return 1; }
+  # not set for the account: the engine's HA then takes "." (the folder heartbeat start runs in) as the log copy base
+  # when ha_copy_log_base is not set either (util_common.c); this script keeps $CUBRID/databases for its own paths
+  CUBRID_DATABASES_GIVEN=yes; [ -n "${CUBRID_DATABASES:-}" ] || CUBRID_DATABASES_GIVEN=no
   CUBRID_DATABASES=${CUBRID_DATABASES:-$CUBRID/databases}
   export CUBRID CUBRID_DATABASES
 }
@@ -187,6 +190,7 @@ node_info() {
   echo "LOGIN_SHELL=$sh_"
   echo "CUBRID=${CUBRID:-}"
   echo "CUBRID_DATABASES=${CUBRID_DATABASES:-}"
+  echo "CUBRID_DATABASES_GIVEN=${CUBRID_DATABASES_GIVEN:-yes}"
   echo "ACCOUNT=$(id -un)"
   echo "HOME_DIR=${HOME:-}"
   rel=$("$CUBRID/bin/cubrid_rel" 2>/dev/null </dev/null | grep -m1 CUBRID)

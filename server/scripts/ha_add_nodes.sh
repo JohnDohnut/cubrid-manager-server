@@ -749,7 +749,10 @@ env_match() {
     [ha_copy_log_base]="$2")
   for k in account '$CUBRID' '$CUBRID_DATABASES' '$HOME' ha_copy_log_base; do
     mine=${here[$k]%/} theirs=${there[$k]%/}
-    [ "$mine" = "$theirs" ] && continue
+    # "." (no ha_copy_log_base, no $CUBRID_DATABASES): the log copies would go to whatever folder HA starts in
+    [ "$k" = ha_copy_log_base ] && [ "$mine" = . ] && mine='. (not set: no ha_copy_log_base and no $CUBRID_DATABASES)'
+    [ "$k" = ha_copy_log_base ] && [ "$theirs" = . ] && theirs='. (not set: no ha_copy_log_base and no $CUBRID_DATABASES)'
+    [ "$mine" = "$theirs" ] && [[ $mine != .* ]] && continue
     ENV_MISMATCH+=("$h"$'\t'"$k"$'\t'"$theirs"$'\t'"$mine")
   done
 }
@@ -1098,7 +1101,12 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   # the replication log folder as it takes effect there: an existing node's setting (unset: $CUBRID_DATABASES), the
   # one the job writes on a new node (--repl-log-home, or this server's)
   local cb
-  if [ "$kind" = existing ]; then cb=$(kv "$OUT" HA_COPY_LOG_BASE); cb=${cb:-${N_CUBDB[$h]}}; else cb=${REPL_HOME:-${N_COPYBASE[$L]}}; fi
+  if [ "$kind" = existing ]; then
+    cb=$(kv "$OUT" HA_COPY_LOG_BASE)
+    [ -z "$cb" ] && [ "$(kv "$OUT" CUBRID_DATABASES_GIVEN)" = no ] && cb=.
+    cb=${cb:-${N_CUBDB[$h]}}
+  else cb=${REPL_HOME:-${N_COPYBASE[$L]}}
+  fi
   env_match "$h" "$cb"
   local servers
   servers=$(kv "$OUT" SERVERS)
@@ -2599,6 +2607,7 @@ if ! st_precheck; then
 fi
 # where this server keeps its log copies (S18 checks there which copy folders the job makes)
 N_COPYBASE[$L]=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_copy_log_base)
+[ -z "${N_COPYBASE[$L]}" ] && [ "$(kv "${NODE_INFO[$L]}" CUBRID_DATABASES_GIVEN)" = no ] && N_COPYBASE[$L]=.
 N_COPYBASE[$L]=${N_COPYBASE[$L]:-$CUBRID_DATABASES}
 build_steps
 S_STATE[0]=done
