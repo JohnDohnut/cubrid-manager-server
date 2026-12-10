@@ -838,6 +838,21 @@ node_clear() {
 }
 
 node_remove() { local p; for p in "$@"; do rm -rf "$p"; done; }
+# apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
+# node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
+# folder: "ROW <path>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>"
+node_apply_rows() {
+  local db=$1 p out
+  shift
+  for p in "$@"; do
+    out=$(timeout 40 cubrid applyinfo -L "$p" -a "$db" 2>&1 </dev/null)
+    if printf '%s\n' "$out" | sed -n '/\*\*\* Applied Info/,/\*\*\* Copied/p' | grep -q '^Insert count'; then echo "ROW $p"
+    elif [[ $out == *"Can't generate the applied info"* ]]; then echo "NOROW $p"
+    else echo "UNKNOWN $p $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -1 | cut -c1-200)"
+    fi
+  done
+  return 0
+}
 
 node_restore() {   # restore <db> <backup dir> <master> <source state>
   # -u: the volumes go where this node's databases.txt says, not where they were on the master
@@ -965,6 +980,7 @@ allowed() {
     mkdir) for p in "$@"; do valid_path "$p" && { under_backup "$p" || [ "$p" = "$(copy_base)" ]; } || return 1; done ;;
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
     remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p"; } || return 1; done ;;
+    apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
     clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && is_d_path "$2" ;;
     move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1"; } ;;
     rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1"; } ;;
@@ -1022,6 +1038,7 @@ node_dispatch() {
     move_back) node_move_back "$@" ;;
     clear) node_clear "$@" ;;
     remove) node_remove "$@" ;;
+    apply_rows) node_apply_rows "$@" ;;
     rmdir_empty) rmdir "$1" 2>/dev/null; true ;;
     mkdir) mkdir -p "$@" ;;
     restore) node_restore "$@" ;;
