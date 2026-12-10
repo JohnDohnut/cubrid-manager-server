@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261208.2
+SCRIPT_VERSION=5.0.0-20261210.1
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -200,6 +200,7 @@ node_info() {
   if cub_master_running; then echo "CUB_MASTER=yes"; else echo "CUB_MASTER=no"; fi
   if own_proc_running cub_broker; then echo "BROKER=yes"; else echo "BROKER=no"; fi
   if own_proc_running cub_manager; then echo "MANAGER=yes"; else echo "MANAGER=no"; fi
+  if own_proc_running cub_gateway; then echo "GATEWAY=yes"; else echo "GATEWAY=no"; fi
   echo "SERVICE=$(conf_get "$CUBRID/conf/cubrid.conf" "[service]" service)"
   echo "SERVERS=$(cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
   echo "DBTXT=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
@@ -467,18 +468,19 @@ node_master_start() { node_detached cub_master; sleep 2; cub_master_running; }
 
 # ---- the full restart of an HA group (ha_add_nodes.sh): every node stops, then they start from the old master
 
-# down [<db>...] : heartbeat stop (when HA runs), the given databases (running without HA) stop, cubrid service stop,
-# then a broker or cub_master that is still there. The manager stops too when the service list has it.
+# down [<db>...] : heartbeat stop (when HA runs), the given databases (running without HA) stop, the broker and the
+# gateway stop (when they run), then cub_master (cub_commdb -A). Not cubrid service stop: the manager keeps running
+# on every node (the screen keeps its answers during the restart; it is no part of HA).
 node_down() {
   if cub_master_running && timeout 30 cubrid heartbeat status </dev/null 2>/dev/null | grep -q "HA-Node Info"; then
     node_detached cubrid heartbeat stop
   fi
   [ $# -gt 0 ] && node_server_stop_ensure "$@"
-  node_detached cubrid service stop
   own_proc_running cub_broker && node_detached cubrid broker stop
+  own_proc_running cub_gateway && node_detached cubrid gateway stop
   cub_master_running && node_master_down
   local p left=""
-  for p in cub_master cub_broker cub_server copylogdb applylogdb; do own_proc_running "$p" && left+=" $p"; done
+  for p in cub_master cub_broker cub_gateway cub_server copylogdb applylogdb; do own_proc_running "$p" && left+=" $p"; done
   [ -z "$left" ] && { echo "DOWN"; return 0; }
   echo "STILL_RUNNING$left"
   return 1
@@ -519,12 +521,14 @@ node_manager_start() (
   node_detached cubrid manager start
 )
 
-# up_rest <broker 0|1> <manager 0|1> [<db>...] : after the HA start, what ran before the stop besides HA
+# up_rest <broker 0|1> <manager 0|1> <gateway 0|1> [<db>...] : after the HA start, what ran before the stop besides
+# HA. The manager is not stopped by down; it is started (from the home folder) only when it ran and is gone.
 node_up_rest() {
-  local b=$1 m=$2 rc=0
-  shift 2
+  local b=$1 m=$2 g=$3 rc=0
+  shift 3
   if [ $# -gt 0 ]; then node_server_ensure "$@" || rc=1; fi
   if [ "$b" = 1 ] && ! own_proc_running cub_broker; then node_detached cubrid broker start || rc=1; fi
+  if [ "$g" = 1 ] && ! own_proc_running cub_gateway; then node_detached cubrid gateway start || rc=1; fi
   if [ "$m" = 1 ] && ! own_proc_running cub_manager; then node_manager_start || rc=1; fi
   return $rc
 }
@@ -592,7 +596,7 @@ node_busy() {
     # the utilities that change something, not someone's status call
     case ${pat[0]} in
       "cubrid heartbeat "|"cubrid server ") [[ $a =~ cubrid\ (heartbeat|server)\ (start|stop|reload|repl|replication) ]] || continue ;;
-      "cubrid ") [[ $a =~ cubrid\ (heartbeat|server|service|broker|manager)\ (start|stop) || $a == *cub_commdb* ]] || continue ;;
+      "cubrid ") [[ $a =~ cubrid\ (heartbeat|server|service|broker|manager|gateway)\ (start|stop) || $a == *cub_commdb* ]] || continue ;;
     esac
     [ -z "${pat[1]}" ] || [[ $a == *"${pat[1]}"* ]] || continue
     echo "BUSY $a"; hit=1
@@ -788,7 +792,7 @@ allowed() {
     master_down|master_start|ha_start|ha_stop|reload|reload_ensure) [ $# -eq 0 ] ;;
     down) names_ok "$@" ;;
     ha_start_bg|ha_start_result) [ $# -eq 1 ] && tag_ok "$1" ;;
-    up_rest) [[ ${1:-} =~ ^[01]$ && ${2:-} =~ ^[01]$ ]] && { shift 2; names_ok "$@"; } ;;
+    up_rest) [[ ${1:-} =~ ^[01]$ && ${2:-} =~ ^[01]$ && ${3:-} =~ ^[01]$ ]] && { shift 3; names_ok "$@"; } ;;
     repl) [[ $1 == start || $1 == stop ]] && names_ok "$2" && [ $# -eq 2 ] ;;
     repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
     busy) [[ $1 =~ ^[a-z_]+$ ]] ;;

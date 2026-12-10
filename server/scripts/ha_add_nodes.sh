@@ -41,7 +41,7 @@
 #     --node-ip <host>=<ipv4>         the address of a node (the one the manager logged in to); repeat
 #     --hosts-entry <name>=<ipv4>     the address of another name the nodes look up; repeat
 #     --confirm-full-restart          adding to a running HA group whose nodes take new host names: every node stops
-#                                     (heartbeat stop, then cubrid service stop) and starts again from the old master
+#                                     (heartbeat stop, databases, broker, gateway, cub_master; the manager keeps running) and starts again from the old master
 #     --restart-later                 instead: no full restart; the nodes reload and report what needs a restart
 #     --master-active-idle-sec <n>    full restart: the old master counts as stuck when it is not active and nothing
 #                                     in its heartbeat status changed for <n> seconds (default 60)
@@ -158,8 +158,6 @@ mkdir -p "$JOB_DIR" || exit 2
 UUID=$(basename "$JOB_DIR")
 TAG="$UUID"
 LOG="$JOB_DIR/log"
-MGR_MARK="$JOB_DIR/manager_restart"   # this server's manager stopped with the full restart (read by ha_watch.sh too)
-FINISHING=0
 LOCK="$CUBRID/tmp/ha_add_nodes/lock"
 mkdir -p "$(dirname "$LOCK")"
 
@@ -1606,14 +1604,15 @@ st_existing_repl_start() {   # <no> <host>
 # ------------------------------------------------ E2: full restart (adding to a running HA group, cubrid_hosts)
 
 # Every existing node takes the new host names only when its cub_master starts again. With --confirm-full-restart
-# the job stops every node (replicas, slaves, the master last: heartbeat stop, then cubrid service stop) and starts
+# the job stops every node (replicas, slaves, the master last: heartbeat stop, the databases running without HA, the
+# broker and the gateway, then cub_master; the manager keeps running on every node) and starts
 # them from the old master: the old master in the background (alone it can wait for another node), the new nodes
 # right after it without waiting, then the old master has to become active, then the other existing nodes. The old
 # master is never replaced: when it does not become active the job stops there and starts nothing more (another
 # node started first would become the master, and its applylogdb lock file would keep the old master's log).
 FULL_RESTART=0 FR_NEED=0
 FR_REASONS=()
-declare -A FR_OTHERS=() FR_BROKER=() FR_MANAGER=()
+declare -A FR_OTHERS=() FR_BROKER=() FR_MANAGER=() FR_GATEWAY=()
 fr_existing() { [[ " $(existing_order) " == *" $1 "* ]]; }
 fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master would keep the old names
   local e h
@@ -1634,11 +1633,12 @@ fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master w
     for x in $(kv "${NODE_INFO[$h]:-}" SERVERS); do [[ $hadb == *" $x "* ]] || FR_OTHERS[$h]+="$x "; done
     FR_BROKER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" BROKER)" = yes ] && FR_BROKER[$h]=1
     FR_MANAGER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" MANAGER)" = yes ] && FR_MANAGER[$h]=1
+    FR_GATEWAY[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" GATEWAY)" = yes ] && FR_GATEWAY[$h]=1
   done
   return 0
 }
 fr_stop_order() { local a=($(existing_order)) i; for (( i=${#a[@]}-1; i>=0; i-- )); do printf '%s ' "${a[$i]}"; done; }
-fr_spec() { local o=${FR_OTHERS[$1]% }; printf '%s/%s/%s/%s' "$1" "${FR_BROKER[$1]}" "${FR_MANAGER[$1]}" "${o// /,}"; }
+fr_spec() { local o=${FR_OTHERS[$1]% }; printf '%s/%s/%s/%s/%s' "$1" "${FR_BROKER[$1]}" "${FR_MANAGER[$1]}" "${FR_GATEWAY[$1]}" "${o// /,}"; }
 fr_specs() { local h; for h in $(existing_order); do fr_spec "$h"; printf ' '; done; }
 
 # wait_active <host> <idle seconds> <db>... : 0 when every database is active there; 1 when it is not and nothing in
@@ -1681,30 +1681,7 @@ st_full_stop() {   # <no> <host>
     JOB[full_down_at]=$(epoch); job_write
     log "full restart: service interruption starts (stop order: $(fr_stop_order | sed "s/ $//"))"
   fi
-  # this server's manager stops with cubrid service stop: whatever happens next, it starts again before the job ends
-  if [ "${NODE_LOCAL[$h]:-0}" = 1 ] && [ "${FR_MANAGER[$h]}" = 1 ]; then
-    printf '%s\n' "$h" > "$MGR_MARK" || { fail command_failed "cannot write $MGR_MARK (the manager would not start again): nothing stopped"; return 1; }
-  fi
-  on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: heartbeat stop and cubrid service stop did not stop everything: $(one_line "$OUT" | tail -c 300)"; return 1; }
-}
-
-# manager_back: the manager of this server stopped with the full restart (MGR_MARK) starts again, the manager only
-# (nothing of HA, no database, no broker). Called by finish and on any other exit of the script; when the script is
-# killed, ha_watch.sh does the same. A failed step, a stalled old master and a rollback all end here.
-manager_back() {
-  [ -s "$MGR_MARK" ] || return 0
-  local h UNDO_FAILED=0
-  h=$(head -1 "$MGR_MARK")
-  NODE_LOCAL[$h]=1   # the mark names this server (a rollback run has no precheck that sets it)
-  on_node "$h" 120 0 up_rest 0 1
-  if [ "$RC" = 0 ]; then
-    rm -f "$MGR_MARK"
-    log "$h: the manager runs again"
-    return 0
-  fi
-  OUT="$h: cubrid manager start failed: $(one_line "$OUT" | cut -c1-200)"
-  log "$OUT"
-  return 1
+  on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
 }
 
 st_full_start_master() {   # <no>
@@ -1735,23 +1712,23 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
     bg_result "$h" "$TAG.$((i + 1))" || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   done
   if fr_existing "$h"; then
-    on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" ${FR_OTHERS[$h]} \
-      || { fail command_failed "$h: starting what ran before (broker, manager, other databases) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
+      || { fail command_failed "$h: starting what ran before (broker, gateway, other databases; the manager when gone) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   else
     others=${N_OTHERS_UP[$h]}
     [ -n "${others// /}" ] || return 0
     undo_add "$no" "$h" server_stop $others
-    on_node "$h" 600 0 up_rest 0 0 $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
+    on_node "$h" 600 0 up_rest 0 0 0 $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
   fi
 }
 
-# undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/db,db; the old master first). Runs after
+# undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/gateway/db,db; the old master first). Runs after
 # every file is back (the undo log runs backwards). Every node that still runs HA stops first (replicas, slaves, the
-# old master last; heartbeat stop, then cubrid service stop): a running cub_master keeps the names and the log
+# old master last; the same stop as the full restart, the manager keeps running): a running cub_master keeps the names and the log
 # copies it started with, and a reload does not drop them. Then the old master starts first (with the next node
 # right after it, as it may wait for one); when it does not become active nothing more is started.
 group_start() {
-  local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m o
+  local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o
   IFS=, read -ra dbs <<< "$2"
   shift 2
   specs=("$@")
@@ -1763,10 +1740,8 @@ group_start() {
   job_write
   log "rollback: ${JOB[detail]}"
   for (( i=${#specs[@]}-1; i>=0; i-- )); do
-    IFS=/ read -r h b m o <<< "${specs[$i]}"
+    IFS=/ read -r h b m g o <<< "${specs[$i]}"
     ha_runs "$h" || continue
-    # this server's manager stops with cubrid service stop: started again however the rollback ends
-    if [ "$h" = "$L" ] && [ "$m" = 1 ]; then printf '%s\n' "$h" > "$MGR_MARK" || return 1; fi
     on_node "$h" 900 0 down ${o//,/ } || return 1
   done
   on_node "$mh" 60 0 ha_start_bg "$bgtag" || return 1
@@ -1787,8 +1762,8 @@ group_start() {
     if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || return 1
     elif ! ha_runs "$h"; then on_node "$h" 600 0 ha_start || return 1
     fi
-    IFS=/ read -r _ b m o <<< "$s"
-    on_node "$h" 600 0 up_rest "$b" "$m" ${o//,/ } || return 1
+    IFS=/ read -r _ b m g o <<< "$s"
+    on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ } || return 1
   done
   return 0
 }
@@ -2376,8 +2351,9 @@ write_plan() {
     if [ "$FR_NEED" = 1 ]; then
       for x in $(existing_order); do
         [ $first3 = 1 ] || printf ','; first3=0
-        printf '{"host":%s,"broker":%s,"manager":%s,"other_databases":%s}' "$(json_str "$x")" \
+        printf '{"host":%s,"broker":%s,"manager":%s,"gateway":%s,"other_databases":%s}' "$(json_str "$x")" \
           "$([ "${FR_BROKER[$x]}" = 1 ] && echo true || echo false)" "$([ "${FR_MANAGER[$x]}" = 1 ] && echo true || echo false)" \
+          "$([ "${FR_GATEWAY[$x]}" = 1 ] && echo true || echo false)" \
           "$(json_arr ${FR_OTHERS[$x]})"
       done
     fi
@@ -2417,8 +2393,6 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
 }
 
 finish() {   # finish <status>
-  FINISHING=1
-  manager_back || JOB[message]="${JOB[message]:+${JOB[message]}; }$OUT"
   JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
   job_write
   # rollback_blocked keeps the lock (a command may still run on a node) until this job is rolled back
@@ -2434,8 +2408,6 @@ if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
     case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at) JOB[${kvl%%=*}]=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
 fi
-# an exit that does not go through finish still starts this server's manager again
-trap '[ "$FINISHING" = 1 ] || manager_back' EXIT
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
 # the step table first, so the first state the manager sees already has a running step
