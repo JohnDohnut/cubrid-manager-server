@@ -1601,6 +1601,9 @@ st_restore() {   # <no> <host> <db>
   while read -r how p; do [ -n "$p" ] && undo_add "$no" "$h" clear "$how" "$p"; done <<< "${CLEAR_AT_RESTORE[$h/$db]:-}"
   on_node "$h" 21600 0 restore "$db" "$dst" "$MASTER_HOST" "$SRC_STATE" \
     || { fail command_failed "$h: cubrid restoreslave $db failed ($RC): $(one_line "$OUT" | tail -c 300)"; return 1; }
+  # the backup of the master's database is not kept on the new node once it is restored
+  on_node "$h" 600 0 remove "$dst" || log "$h: the received backup $dst could not be removed now ($(one_line "$OUT" | cut -c1-200)); the cleanup step removes it"
+  return 0
 }
 
 st_first_copylog() {   # <no> <host> <db>
@@ -3237,7 +3240,9 @@ rb_incomplete() {
   JOB[error]=rollback_incomplete
   JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200)
   JOB[rollback_failed_output]=$RB_FAIL_OUT
-  if [ -n "$RB_FAILS" ]; then
+  if [ -n "$RB_FAILS" ] && [ "$MODE" = apply ]; then
+    JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now (this task does not change them back): the cause may be the changed settings. Compare them with the copies of the last applied settings in \$CUBRID/var/ha_apply_config/ on $RB_FAIL_NODE, put the values back, then roll this job back again"
+  elif [ -n "$RB_FAILS" ]; then
     JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}): fix the cause on that node (cubrid heartbeat status, the logs in \$CUBRID/log), then roll this job back again; what was undone is skipped and the rest (unrestored) is tried again"
   elif [ -n "$RB_HA_NODES" ]; then
     JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start"
@@ -3583,6 +3588,7 @@ JOB[undone]=partly
 [ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
 if [ $rb = 2 ]; then JOB[auto_rollback_result]=rollback_blocked; finish rollback_blocked; fi
 JOB[auto_rollback_result]=rollback_failed
+[ "$MODE" = apply ] && [ -n "$RB_FAILS" ] && JOB[error_action]="Undoing failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now: the cause may be the changed settings. Compare them with the copies of the last applied settings in \$CUBRID/var/ha_apply_config/ on $RB_FAIL_NODE, put the values back, then roll this job back again"
 JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
 finish rollback_failed
 }

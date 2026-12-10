@@ -71,6 +71,15 @@ own_proc_running() {   # own_proc_running <program>: a process of this account r
     case " $c" in
       " $1 "*|*"/$1 "*) return 0 ;;
     esac
+    # copylogdb and applylogdb run as "cub_admin copylogdb ..." (argv0 is cub_admin; under an emulator a path
+    # comes first): matched by that pair, not by the bare word (a shell whose command line names it is no process of it)
+    case $1 in copylogdb|applylogdb)
+      local a=()
+      read -ra a <<< "$c"
+      # argv0 cub_admin then the name, or the same after one leading program (an emulator such as rosetta)
+      { [ "${a[0]##*/}" = cub_admin ] && [ "${a[1]:-}" = "$1" ]; } && return 0
+      { [ "${a[1]:-}" != "" ] && [ "${a[1]##*/}" = cub_admin ] && { [ "${a[2]:-}" = "$1" ] || { [ "${a[2]:-}" = cub_admin ] && [ "${a[3]:-}" = "$1" ]; }; }; } && return 0 ;;
+    esac
   done
   return 1
 }
@@ -923,7 +932,11 @@ node_backup() {   # backup <db> <dir> : online full backup (on the backup source
 # part file becomes <file>. recv_size <file> : bytes already in <file>.part (to continue after a broken transfer)
 node_recv() {
   local f=$1 size=$2 sum=$3 got
+  # the master's database backup: readable by this account only (folders 0700, files 0600)
+  umask 077
   mkdir -p "${f%/*}" || return 1
+  # folders made earlier (the transfer test, an earlier part) may have the account's default mode
+  chmod 700 "${f%/*}" "${f%/*/*}" 2>/dev/null
   if [ "${4:-}" = --append ]; then cat >> "$f.part" || return 1; else cat > "$f.part" || return 1; fi
   got=$(wc -c < "$f.part" | tr -d ' ')
   [ "$got" = "$size" ] || { echo "SIZE $got"; return 1; }
