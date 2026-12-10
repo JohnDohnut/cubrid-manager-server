@@ -3418,6 +3418,13 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       response["blocked_node"] = job["blocked_node"];
       response["blocked_command"] = job["blocked_command"];
     }
+  if (!job["rollback_failed_node"].empty ())
+    {
+      /* the undo that failed (or the HA check after the rollback), its node and what came back */
+      response["rollback_failed_node"] = job["rollback_failed_node"];
+      response["rollback_failed_command"] = job["rollback_failed_command"];
+      response["rollback_failed_output"] = job["rollback_failed_output"];
+    }
   response["started_at"] = atoi (job["started_at"].c_str ());
   response["ended_at"] = atoi (job["ended_at"].c_str ());
   if (!job["downtime_sec"].empty ())

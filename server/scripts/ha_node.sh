@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.8
+SCRIPT_VERSION=5.0.0-20261210.9
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -579,6 +579,39 @@ node_repl_info() {
 #   RUN_COPY <db> <host> <mode> <path> / RUN_APPLY <db> <path> <mem>   the replication processes' command lines
 #   RUN_SRV <db> <key>=<value>  the running server's value (paramdump) of ha_copy_log_timeout and use_user_hosts
 apply_mark_file() { printf '%s' "$CUBRID/var/ha_apply_config.applied"; }
+# the copies of the setting files as last applied (apply_mark: after an apply and after a node adding job)
+APPLY_SAVED_FILES="cubrid_ha.conf cubrid.conf cubrid_hosts.conf"
+apply_saved_dir() { printf '%s' "$CUBRID/var/ha_apply_config"; }
+# conf_flat <file>: "<section><TAB><key><TAB><value>" per key as the engine reads it (sections and keys lower case,
+# the last line of a key wins, comments and empty lines skipped; keys before any section count as [common])
+conf_flat() {
+  awk '{ t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[.*\]$/ { cur=tolower(substr(t, 2, length(t) - 2)); next }
+    t ~ /^[#;]/ || t == "" { next }
+    { i=index(t, "="); if (i == 0) next; k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k); v=substr(t, i+1); gsub(/^[ \t]+/, "", v)
+      s=(cur == "" ? "common" : cur); id=s "\t" tolower(k); if (!(id in val)) ord[n++]=id; val[id]=v }
+    END { for (j=0; j<n; j++) print ord[j] "\t" val[ord[j]] }' "$1" 2>/dev/null
+}
+# hosts_flat <file>: the lines of cubrid_hosts.conf without comments, spaces made single
+hosts_flat() { sed -e 's/#.*//' -e 's/[[:space:]]\{1,\}/ /g' -e 's/^ //' -e 's/ $//' "$1" 2>/dev/null | grep -v '^$'; }
+# apply_saved_diff: per file, "SAVED_NONE <file>" (no copy yet), or a "SAVED_KEY<TAB><file><TAB><section><TAB><key>
+# <TAB><copy value><TAB><file value>" line per key that differs from the copy (cubrid_hosts.conf: key "*")
+apply_saved_diff() {
+  local f d
+  d=$(apply_saved_dir)
+  for f in $APPLY_SAVED_FILES; do
+    if [ ! -f "$d/$f" ]; then echo "SAVED_NONE $f"; continue; fi
+    if [ "$f" = cubrid_hosts.conf ]; then
+      [ "$(hosts_flat "$d/$f")" = "$(hosts_flat "$CUBRID/conf/$f")" ] || printf 'SAVED_KEY\t%s\tcommon\t*\t\t\n' "$f"
+      continue
+    fi
+    awk -F'\t' -v f="$f" 'FNR == NR { old[$1 FS $2]=$3; seen[$1 FS $2]=1; next }
+      { id=$1 FS $2; if (!(id in seen) || old[id] != $3) print "SAVED_KEY" FS f FS $1 FS $2 FS old[id] FS $3; delete seen[id] }
+      END { for (id in seen) print "SAVED_KEY" FS f FS id FS old[id] FS "" }' \
+      <(conf_flat "$d/$f") <(conf_flat "$CUBRID/conf/$f")
+  done
+}
+
 node_apply_probe() {
   local f p c db k v
   awk '{ t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) } t ~ /^\[/ { cur=t; next } t ~ /^#/ || t == "" { next }
@@ -590,6 +623,7 @@ node_apply_probe() {
     echo "MTIME $f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"
   done
   [ -f "$(apply_mark_file)" ] && sed 's/^/MARK /' "$(apply_mark_file)"
+  apply_saved_diff
   p=""
   for f in /proc/[0-9]*; do
     [ -O "$f" ] || continue
@@ -620,12 +654,19 @@ node_apply_probe() {
   done
   return 0
 }
-# apply_mark : remember the files' mtime as applied (the next probe does not count them as changed)
+# apply_mark : remember the files as applied: their mtime, and a copy of each (the next probe compares the files with
+# the copies key by key; a file that is missing is kept as an empty copy)
 node_apply_mark() {
-  local f
-  mkdir -p "$CUBRID/var" || return 1
+  local f d
+  d=$(apply_saved_dir)
+  mkdir -p "$CUBRID/var" "$d" || return 1
   for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do echo "$f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"; done > "$(apply_mark_file).tmp" \
-    && mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)"
+    && mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)" || return 1
+  for f in $APPLY_SAVED_FILES; do
+    if [ -f "$CUBRID/conf/$f" ]; then cp -p "$CUBRID/conf/$f" "$d/$f.tmp" || return 1; else : > "$d/$f.tmp" || return 1; fi
+    mv -f "$d/$f.tmp" "$d/$f" || return 1
+  done
+  echo "MARKED $d"
 }
 # hb_restart : heartbeat stop, then heartbeat start (cub_master keeps running): the databases and replication processes
 # of the node start again with the files' values

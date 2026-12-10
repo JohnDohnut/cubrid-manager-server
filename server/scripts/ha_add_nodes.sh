@@ -1268,6 +1268,7 @@ action_for() {
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
+    rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
     undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
     *) echo "See the message" ;;
   esac
@@ -1832,7 +1833,11 @@ rb_check_ha() {
   [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
   for h in "${EX_HOST[@]}" $( [ "${JOB[case]:-0}" = 1 ] || [ "${JOB[case]:-0}" = 2 ] || echo "$L"); do
     for i in $(seq 1 12); do ha_live "$h" && break; sleep 5; done
-    ha_live "$h" || bad+="${bad:+; }$h: HA does not run after the rollback ($HA_LIVE_NOTE)"
+    if ! ha_live "$h"; then
+      bad+="${bad:+; }$h: HA does not run after the rollback ($HA_LIVE_NOTE)"
+      RB_HA_NODES+="${RB_HA_NODES:+ }$h"
+      [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$h RB_FAIL_CMD="cubrid heartbeat status" RB_FAIL_OUT=$HA_LIVE_NOTE; }
+    fi
   done
   [ -z "$bad" ] && return 0
   RB_NOTE="${RB_NOTE:+$RB_NOTE; }$bad"
@@ -1908,6 +1913,7 @@ ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
   if [ -n "$sec" ] && [ "$sec" != common ]; then
     case $1:$sec in
       cubrid.conf:service) echo "0 used by cubrid service start and stop only" ;;
+      cubrid.conf:standalone) echo "0 read by the utilities in standalone mode only" ;;
       cubrid.conf:@*)
         db=${sec#@}
         if [ "$key" = ha_mode ]; then echo "9 turning HA on or off for a database is not applied by this task"
@@ -2055,9 +2061,17 @@ ap_detect() {
         ap_add "$h" cubrid.conf use_user_hosts "$v" "$x" process
       fi
     done < <(printf '%s\n' "$out" | grep '^RUN_SRV ')
-    # a file changed after cub_master started (and after the last apply), with no key found above or given
+    # the keys that differ from the copy kept by the last apply or node adding job (apply_mark on the node)
+    while IFS= read -r line; do
+      tsplit "$line"
+      k=${TF[3]}; [ "${TF[2]}" = common ] || k="[${TF[2]}] $k"
+      ap_add "$h" "${TF[1]}" "$k" "${TF[4]}" "${TF[5]}" saved_copy
+    done < <(printf '%s\n' "$out" | grep $'^SAVED_KEY\t')
+    # no copy yet (no apply or node adding job since): a file changed after cub_master started (and after the last
+    # mark), with no key found above or given
     mstart=$(kv "$out" MASTER_START)
     for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do
+      grep -qx "SAVED_NONE $f" <<< "$out" || continue
       mt=$(printf '%s\n' "$out" | awk -v f="$f" '$1 == "MTIME" && $2 == f { print $3 }')
       mk=$(printf '%s\n' "$out" | awk -v f="$f" '$1 == "MARK" && $2 == f { print $3 }')
       [ "${mstart:-0}" != 0 ] && [ "${mt:-0}" -gt "$mstart" ] && [ "$mt" != "$mk" ] || continue
@@ -2076,6 +2090,15 @@ ap_detect() {
     [ "$lv" -gt "${AP_LEVEL[$h]}" ] && AP_LEVEL[$h]=$lv
     [ "$lv" -gt 0 ] && AP_KEYS[$h]+="${AP_KEYS[$h]:+ }$k"
     [ "$lv" = 9 ] && AP_REFUSE_MSG+="${AP_REFUSE_MSG:+; }$h $f $k: ${TF[7]}"
+    # kept in seconds, but a number without a unit is read as milliseconds (util_time_string_to_msec, rounded up
+    # to a second): ha_check_disk_failure_interval=300 runs as 1 s, then as ha_copy_log_timeout + 10 s at least
+    case $(lc "${k##* }") in ha_check_disk_failure_interval|ha_replica_delay|ha_delay_limit|ha_delay_limit_delta)
+      if [[ ${TF[4]// /} =~ ^[0-9]+$ ]]; then
+        x="$h: ${k##* }=${TF[4]// /} has no unit, so CUBRID reads it as milliseconds (${TF[4]// /} ms, rounded up to a second); write ${TF[4]// /}s for seconds"
+        [ "$(lc "${k##* }")" = ha_check_disk_failure_interval ] && x+=" (a value below ha_copy_log_timeout + 10 s runs as ha_copy_log_timeout + 10 s)"
+        [[ " ${WARN[*]} " == *"$x"* ]] || WARN+=("$x")
+      fi ;;
+    esac
   done
   AP_OVERALL=0
   for h in $L "${EX_HOST[@]}"; do
@@ -2108,9 +2131,12 @@ ap_build_steps() {
       step_add A4 apply_pending "Record the nodes that still need a restart" "" ""
     fi
   fi
-  if [ "$AP_OVERALL" -ge 1 ] && { [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" -le 1 ]; }; then
-    for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
-    for h in $(existing_order); do step_add A5 apply_mark "Remember the applied settings" "$h" ""; done
+  if [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" -le 1 ]; then
+    if [ "$AP_OVERALL" -ge 1 ]; then
+      for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
+    fi
+    # the copies of the files follow them (also when nothing needed a restart or a reload)
+    [ ${#AP_CHANGES[@]} -gt 0 ] && for h in $(existing_order); do step_add A5 apply_mark "Remember the applied settings" "$h" ""; done
   fi
 }
 
@@ -2150,7 +2176,12 @@ st_apply_pending() {   # restart_later: what still needs a restart, per node
   done
 }
 
-st_apply_mark() { on_node "$2" 60 0 apply_mark || { fail command_failed "$2: cannot record the applied settings: $(one_line "$OUT")"; return 1; }; }
+st_apply_mark() {
+  on_node "$2" 60 0 apply_mark && return 0
+  # after a node adding job everything is done: a copy that cannot be kept is only reported
+  if [ "$MODE" != apply ]; then log "$2: cannot keep the copies of the setting files: $(one_line "$OUT")"; return 0; fi
+  fail command_failed "$2: cannot record the applied settings: $(one_line "$OUT")"
+}
 
 write_plan_apply() {
   local tmp="$JOB_DIR/plan.tmp" first=1 e h f k rv fv by lv why i
@@ -2256,9 +2287,13 @@ lsa_ge() {
 #   Required and Final LSA and that log end, and the copy has reached it, there is nothing to apply.
 # - It passes only after the pids stayed the same for REPL_STABLE_SEC.
 # The values go to repl_checks (status replication_checks; basis applied_lsa or no_replication_records).
-REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20 RB_BLOCK_NODE="" RB_BLOCK_CMD=""
-repl_put() {   # <host> <db> <verified yes|no> <message> [<basis>], from the last repl_info output
-  REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$OUT" MASTER_EOF)"$'\t'"$(kv "$OUT" COPIED_APPEND)"$'\t'"$(kv "$OUT" APPLIED_FINAL)"$'\t'"$(kv "$OUT" COPY_DELAY)"$'\t'"$(kv "$OUT" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA"$'\t'"${5:-}")
+REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20 RB_BLOCK_NODE="" RB_BLOCK_CMD="" REPL_INFO=""
+RB_FAILS="" RB_FAIL_NODE="" RB_FAIL_CMD="" RB_FAIL_OUT="" RB_HA_NODES=""
+# repl_put <host> <db> <verified yes|no> <message> [<basis>], from REPL_INFO (the last repl_info output: the scan of the
+# copied log and the pid check run other commands in between)
+repl_put() {
+  local i=$REPL_INFO
+  REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$i" MASTER_EOF)"$'\t'"$(kv "$i" COPIED_APPEND)"$'\t'"$(kv "$i" APPLIED_FINAL)"$'\t'"$(kv "$i" COPY_DELAY)"$'\t'"$(kv "$i" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA"$'\t'"${5:-}")
   printf '%s\n' "${REPL_LINES[@]}" > "$JOB_DIR/repl_checks.tmp" && mv -f "$JOB_DIR/repl_checks.tmp" "$JOB_DIR/repl_checks"
 }
 lsa_lt() { ! lsa_ge "$1" "$2"; }
@@ -2287,12 +2322,14 @@ repl_nothing_to_apply() {
 repl_verify() {
   local h=$1 db=$2 dir end me ce cd ad af ar why pids pids0 restarts=0 stable_since from info
   dir="${N_HOME[$h]:-${N_COPYBASE[$h]}}/${db}_$MASTER_HOST"
-  TARGET_LSA="" SCAN_NOTE=""
+  TARGET_LSA="" SCAN_NOTE="" REPL_INFO=""
   pids0=$(repl_pids "$h" "$db")
   if [[ $pids0 == *none* ]]; then
     why=""; [[ ${pids0% *} == none ]] && why="no copylogdb of $db from $MASTER_HOST"
     [[ ${pids0#* } == none ]] && why="${why:+$why, }no applylogdb of $db from $MASTER_HOST"
-    OUT=""; repl_put "$h" "$db" no "$why"
+    # the positions as they are (the copied log may be there from before): the report shows them anyway
+    on_node "$h" 60 0 repl_info "$db" "$MASTER_HOST" "$dir" && REPL_INFO=$OUT
+    repl_put "$h" "$db" no "$why"
     fail repl_not_verified "$h: $why"
     return 1
   fi
@@ -2300,7 +2337,7 @@ repl_verify() {
   end=$(( $(epoch) + REPL_SEC ))
   while :; do
     on_node "$h" 60 0 repl_info "$db" "$MASTER_HOST" "$dir"
-    info=$OUT
+    info=$OUT REPL_INFO=$OUT
     pids=$(repl_pids "$h" "$db")
     OUT=$info
     if [ "$pids" != "$pids0" ]; then
@@ -2333,7 +2370,7 @@ repl_verify() {
     if [ "$(epoch)" -ge "$end" ]; then
       why="did not catch up with $MASTER_HOST in $REPL_SEC s (master log end ${me:-unknown}, copied ${ce:-unknown}, applied ${af:-unknown}, delay: copy ${cd:-?} pages, apply ${ad:-?} pages)"
       [ -n "$SCAN_NOTE" ] && why+="; $SCAN_NOTE"
-      [ -n "$(kv "$OUT" NOTE)" ] && why+="; applyinfo: $(kv "$OUT" NOTE)"
+      [ -n "$(kv "$info" NOTE)" ] && why+="; applyinfo: $(kv "$info" NOTE)"
       repl_put "$h" "$db" no "$why"
       fail repl_not_caught_up "$h $db: $why"
       return 1
@@ -2431,6 +2468,12 @@ build_steps() {
     step_add S20 verify_existing "Check that the existing nodes copy the new slaves' logs" "" ""
   fi
   step_add S21 cleanup "Remove the backup files" "" ""
+  # the copies of the setting files as applied, for the next settings apply (ha_apply_config compares with them)
+  if [ "$START_HA" = 1 ]; then
+    for h in $(existing_order) "${NEW_HOST[@]}"; do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
+  else
+    for h in $(existing_order); do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
+  fi
 }
 
 run_step() {   # run_step <index>
@@ -2603,6 +2646,15 @@ report_stop() {
 
 # ------------------------------------------------ rollback
 
+# out_cause <output>: the last line that says why ("execv: Permission denied"), then the CUBRID command that failed
+# ("++ cubrid heartbeat start: fail"); the echoed commands ("@ ...") are skipped
+out_cause() {
+  local l c
+  l=$(printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | grep -v '^@' | grep -v '^++ .*: \(fail\|success\)$' | tail -1)
+  c=$(printf '%s\n' "$1" | grep '^++ .*: fail$' | tail -1)
+  if [ -n "$l" ] && [ -n "$c" ]; then printf '%s (%s)' "$l" "$c"; else printf '%s' "${l:-$c}"; fi
+}
+
 undo_one() {   # undo_one <host> <kind> [args...] ; 0 when it is back
   local h=$1 kind=$2
   shift 2
@@ -2694,10 +2746,20 @@ rollback_all() {
         continue
       fi
     fi
+    # an undo that calls fail() (group_start, node_up) does not replace the job's own failure
+    local fc=$FAIL_CODE fm=$FAIL_MSG ud
+    FAIL_MSG=""
     if undo_one "$h" "$kind" "${a[@]}"; then
+      FAIL_CODE=$fc FAIL_MSG=$fm
       printf 'D\t%s\n' "$n" >> "$UNDO"
       if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ]; then step_set $((step - 1)) rolled_back; fi
     else
+      ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
+      [ -n "$ud" ] || ud=$(out_cause "$OUT")
+      ud=$(one_line "$ud" | cut -c1-300)
+      # what failed, for the report (rollback_incomplete): the first failure is the one shown with its node
+      RB_FAILS+="${RB_FAILS:+; }$h: $kind ${args//$'\t'/ } (${ud:-no output})"
+      [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$h RB_FAIL_CMD="$kind ${args//$'\t'/ }" RB_FAIL_OUT=$ud; }
       unrestored+="$h $kind ${args//$'\t'/ };"
       if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
         [[ " ${JOB[lost_nodes]:-} " == *" $h "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$h"
@@ -2954,6 +3016,20 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
   done
 }
 
+# rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
+rb_incomplete() {
+  JOB[error]=rollback_incomplete
+  JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200)
+  JOB[rollback_failed_output]=$RB_FAIL_OUT
+  if [ -n "$RB_FAILS" ]; then
+    JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}): fix the cause on that node (cubrid heartbeat status, the logs in \$CUBRID/log), then roll this job back again; what was undone is skipped and the rest (unrestored) is tried again"
+  elif [ -n "$RB_HA_NODES" ]; then
+    JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start"
+  else
+    JOB[error_action]=$(action_for rollback_incomplete)
+  fi
+}
+
 finish() {   # finish <status>
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
@@ -3038,10 +3114,11 @@ if [ "$ACTION" = rollback ]; then
   # the name files are back as the running cub_masters read them
   if [ $rb = 0 ]; then
     rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; finish rolled_back; }
-    JOB[error]=rollback_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
+    rb_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
   fi
-  JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_NOTE:+; $RB_NOTE}"
+  JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
   [ $rb = 2 ] && finish rollback_blocked
+  rb_incomplete
   finish rollback_failed
 fi
 if [ "$ACTION" = cleanup ]; then
@@ -3239,13 +3316,16 @@ RB_NOTE=""
 rollback_all; rb=$?
 if [ $rb = 0 ]; then
   if ! rb_check_ha; then
-    JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly; finish rollback_failed
+    JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly
+    JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
+    finish rollback_failed
   fi
   rm -f "$JOB_DIR/restart_pending"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi
-[ -n "$RB_NOTE" ] && JOB[message]="$FAIL_MSG; $RB_NOTE"
+[ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
 [ $rb = 2 ] && finish rollback_blocked
+JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
 finish rollback_failed
 }
