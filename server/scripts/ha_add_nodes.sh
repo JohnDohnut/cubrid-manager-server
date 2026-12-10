@@ -1033,24 +1033,37 @@ earlier_busy() {
 # stale_copies <existing host>: a log copy folder <db>_<new slave> left by an earlier node of that name. Its applied
 # position stays in the database (db_ha_apply_info) and the new slave would be read from that old position.
 stale_copies() {
-  local h=$1 x db p=() found
+  local h=$1 x db p=() found rows=() tbl steps=""
   for x in "${NEW_SLAVES[@]}"; do for db in "${D[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done; done
   [ ${#p[@]} -eq 0 ] && return 0
   on_node "$h" 60 0 exists "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders"; return 1; }
   found=$(printf '%s\n' "$OUT" | sed -n 's/^EXISTS //p' | tr '\n' ' ')
-  [ -z "$found" ] || { fail stale_copy_folder "$h: replication data of an earlier node with the same name remains: $found"; return 1; }
   # the applied position of such a copy can stay without its folder (the folder removed by hand): the master's
   # applylogdb would read the new node's log from that old position, end at once, and fail the master's start
-  local db rows=()
   for db in "${D[@]}"; do
     p=(); for x in "${NEW_SLAVES[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done
     on_node "$h" 300 0 apply_rows "$db" "${p[@]}" || { fail precheck_failed "$h: cannot read the applied positions of $db"; return 1; }
-    rows+=($(printf '%s\n' "$OUT" | sed -n 's/^ROW //p'))
     if [[ $OUT == *UNKNOWN* ]]; then
       fail precheck_failed "$h: cannot read the applied positions of $db: $(printf '%s\n' "$OUT" | grep -m1 '^UNKNOWN' | cut -c9-300)"; return 1
     fi
+    for x in $(printf '%s\n' "$OUT" | sed -n 's/^ROW //p'); do rows+=("$db $x"); done
   done
-  [ ${#rows[@]} -eq 0 ] || { fail stale_apply_info "$h: an earlier attempt to add a node with this name left its applied position (db_ha_apply_info) for ${rows[*]}"; return 1; }
+  [ -z "$found" ] && [ ${#rows[@]} -eq 0 ] && return 0
+  # what to do, with the node's values: the row first (csql --sysadm as dba, on the master: a standby refuses
+  # writes), then the folder. The catalog is db_ha_apply_info up to 11.4, _db_ha_apply_info from 11.5
+  tbl=db_ha_apply_info
+  case ${VERSION:-} in 11.[5-9]*|1[2-9].*|[2-9][0-9].*) tbl=_db_ha_apply_info ;; esac
+  for x in "${rows[@]}"; do
+    steps+="${steps:+; }on $h run csql --sysadm -u dba ${x%% *}@localhost, then DELETE FROM $tbl WHERE copied_log_path = '${x#* }'; then COMMIT"
+  done
+  for x in $found; do steps+="${steps:+; }then remove the folder $x on $h"; done
+  STALE_ACTION="An earlier attempt to add a node with this name left its replication records on $h: $steps. Do it while $h is the master (a standby refuses writes), then run again"
+  if [ -n "$found" ]; then
+    fail stale_copy_folder "$h: replication data of an earlier node with the same name remains: $found${rows:+(and its applied position in the database)}"
+  else
+    fail stale_apply_info "$h: an earlier attempt to add a node with this name left its applied position (db_ha_apply_info) for $(for x in "${rows[@]}"; do printf '%s ' "${x#* }"; done)"
+  fi
+  return 1
 }
 
 # node_login_check <host>: the shell first, then $CUBRID, then the node script (missing, other version, changed,
@@ -1283,8 +1296,7 @@ action_for() {
     master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
     confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
-    stale_apply_info) echo "An earlier attempt to add a node with this name left its applied position (db_ha_apply_info) on the existing node" ;;
-    stale_copy_folder) echo "An earlier node with this name left replication data: remove the folder and its applied position in the database (see the manual), or use another node name. Removing the folder alone can leave the old applied position in the database" ;;
+    stale_apply_info|stale_copy_folder) echo "${STALE_ACTION:-An earlier attempt to add a node with this name left its replication records on an existing node}" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
