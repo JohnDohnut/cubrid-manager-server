@@ -1885,7 +1885,7 @@ ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
     esac
     return
   fi
-  set -- "$1" "$key"
+  set -- "$1" "$(lc "$key")"
   case $1 in
     cubrid.conf)
       case $2 in
@@ -1896,12 +1896,16 @@ ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
       esac
       return ;;
   esac
+  # the names are the engine's PRM_NAME_* (system_parameter.c); a key not listed is judged as read by cub_master
   case $2 in
-    ha_ping_hosts|ha_tcp_ping_hosts|ha_ping_timeout|ha_check_disk_failure_interval_in_secs) echo "1 hb reload applies it" ;;
+    ha_ping_hosts|ha_tcp_ping_hosts|ha_ping_timeout|ha_check_disk_failure_interval) echo "1 hb reload applies it" ;;
     ha_node_list|ha_replica_list) echo "1 hb reload applies the order (the same nodes)" ;;
     ha_copy_sync_mode|ha_apply_max_mem_size) echo "2 heartbeat start passes it to copylogdb and applylogdb" ;;
-    ha_copy_log_timeout|ha_delay_limit_in_secs|ha_delay_limit_delta_in_secs) echo "2 the database server reads it when it starts" ;;
-    ha_applylogdb_*|ha_sql_logging|ha_sql_log_*|ha_replica_delay*|ha_replica_time_bound|ha_repl_filter_*|ha_copy_log_max_archives) echo "2 copylogdb or applylogdb reads it when it starts" ;;
+    ha_copy_log_timeout|ha_delay_limit|ha_delay_limit_delta) echo "2 the database server reads it when it starts" ;;
+    ha_applylogdb_retry_error_list|ha_applylogdb_ignore_error_list|ha_applylogdb_log_wait_time_in_secs|\
+    ha_applylogdb_max_commit_interval_in_msecs|ha_applylogdb_max_commit_interval|ha_enable_sql_logging|\
+    ha_sql_log_max_size_in_mbytes|ha_sql_log_path|ha_sql_log_max_count|ha_replica_delay|ha_replica_time_bound|\
+    ha_repl_filter_type|ha_repl_filter_file|ha_copy_log_max_archives) echo "2 copylogdb or applylogdb reads it when it starts" ;;
     ha_port_id) echo "4 cub_master binds the port when it starts and every node has to use the same one" ;;
     ha_copy_log_base) echo "9 the applied positions are kept per log copy path: the copies would start again from nothing" ;;
     ha_db_list) echo "9 putting a database into HA or taking it out is not applied by this task" ;;
@@ -1932,7 +1936,12 @@ words() { awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? " " : ""), $i }
 sorted_words() { tr -s ' \t' '\n\n' | grep -v '^$' | sort | words; }
 # tsplit <line>: its tab fields in TF (by hand: a tab IFS would merge empty fields)
 tsplit() { local l=$1; TF=(); while :; do TF+=("${l%%$'\t'*}"); [[ $l == *$'\t'* ]] || break; l=${l#*$'\t'}; done; }
-yesno() { case $(lc "$1") in y|yes|on|true|1) echo yes ;; n|no|off|false|0) echo no ;; *) echo "$1" ;; esac; }
+yesno() { case $(lc "$1") in y|yes|on|true|1) echo yes ;; n|no|off|false|0) echo no ;; *) lc "$1" ;; esac; }
+# num <value>: an integer as written in a file or printed by paramdump (spaces, a sign and leading zeros dropped)
+num() { local v=${1//[[:space:]]/}; v=${v#+}; [[ $v =~ ^[0-9]+$ ]] && echo $(( 10#$v )) || lc "$v"; }
+# the engine's defaults of the keys compared with the running values (system_parameter.c prm_Def, heartbeat.h):
+# a key missing from the file runs with these
+AP_DEFAULT_COPY_LOG_TIMEOUT=5 AP_DEFAULT_APPLY_MAX_MEM=500 AP_DEFAULT_USE_USER_HOSTS=no
 
 # ap_detect: every node's files against what its processes run on (A), plus the editor's keys (B)
 ap_detect() {
@@ -1996,19 +2005,21 @@ ap_detect() {
       fi
       [ -z "$want" ] || [ "$(lc "$mode")" = "$want" ] || ap_add "$h" cubrid_ha.conf ha_copy_sync_mode "$host:$mode" "${fv[ha_copy_sync_mode]:-}" process
     done < <(printf '%s\n' "$out" | grep '^RUN_COPY ')
-    if [ -n "${fv[ha_apply_max_mem_size]:-}" ]; then
-      while read -r _ db path mem; do
-        [ -n "$mem" ] && [ "$mem" != "${fv[ha_apply_max_mem_size]}" ] && ap_add "$h" cubrid_ha.conf ha_apply_max_mem_size "$mem" "${fv[ha_apply_max_mem_size]}" process
-      done < <(printf '%s\n' "$out" | grep '^RUN_APPLY ')
-    fi
+    # a key missing from the file runs with the engine's default: compared as that, values normalized
+    while read -r _ db path mem; do
+      [ -n "$mem" ] || continue
+      [ "$(num "$mem")" = "$(num "${fv[ha_apply_max_mem_size]:-$AP_DEFAULT_APPLY_MAX_MEM}")" ] \
+        || ap_add "$h" cubrid_ha.conf ha_apply_max_mem_size "$mem" "${fv[ha_apply_max_mem_size]:-}" process
+    done < <(printf '%s\n' "$out" | grep '^RUN_APPLY ')
     # the running servers' values
     while read -r _ db x; do
       k=${x%%=*} v=${x#*=}
-      if [ "$k" = ha_copy_log_timeout ] && [ -n "${fv[ha_copy_log_timeout]:-}" ] && [ "$v" != "${fv[ha_copy_log_timeout]}" ]; then
-        ap_add "$h" cubrid_ha.conf ha_copy_log_timeout "$v" "${fv[ha_copy_log_timeout]}" process
+      if [ "$k" = ha_copy_log_timeout ] && [ "$(num "$v")" != "$(num "${fv[ha_copy_log_timeout]:-$AP_DEFAULT_COPY_LOG_TIMEOUT}")" ]; then
+        ap_add "$h" cubrid_ha.conf ha_copy_log_timeout "$v" "${fv[ha_copy_log_timeout]:-}" process
       fi
-      if [ "$k" = use_user_hosts ] && [ "$(yesno "$v")" != "$(yesno "$(kv "$out" FILE_UUH)")" ]; then
-        ap_add "$h" cubrid.conf use_user_hosts "$v" "$(kv "$out" FILE_UUH)" process
+      x=$(kv "$out" FILE_UUH)
+      if [ "$k" = use_user_hosts ] && [ "$(yesno "$v")" != "$(yesno "${x:-$AP_DEFAULT_USE_USER_HOSTS}")" ]; then
+        ap_add "$h" cubrid.conf use_user_hosts "$v" "$x" process
       fi
     done < <(printf '%s\n' "$out" | grep '^RUN_SRV ')
     # a file changed after cub_master started (and after the last apply), with no key found above or given
