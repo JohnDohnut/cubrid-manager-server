@@ -1239,7 +1239,7 @@ action_for() {
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
-    cancelled) echo "Nothing was undone; see the changes so far" ;;
+    cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
     hosts_unresolved) echo "Give the address of each name marked unresolved (the node's IP, or a hosts entry), then run again" ;;
     hosts_inconsistent) echo "The nodes have different addresses for a name: give the right one with the request, then run again" ;;
     hosts_conflict) echo "A node's cubrid_hosts.conf has the name with another address, or the address under another name: fix that file (or the address given), then run again" ;;
@@ -1952,6 +1952,7 @@ group_start() {
     break
   done
   fr_wait_master "$idle" "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || return 1
+  JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
   for s in "${specs[@]}"; do
     h=${s%%/*}
     if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || return 1
@@ -3108,6 +3109,24 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
   done
 }
 
+# undo_pending: the undo log has a change not undone yet
+undo_pending() { [ -s "$UNDO" ] && awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 == "D" && ($2 in u) { delete u[$2]; n-- } END { exit !(n > 0) }' "$UNDO"; }
+# group_down: a full restart stopped the group and the old master was not seen active since
+group_down() { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; }
+# hold_lock <why>: the job keeps the HA lock (other jobs are refused) until it is rolled back. A job never lets the
+# lock go while the HA group is stopped, nor with changes not undone (another job would work on top of them)
+hold_lock() {
+  JOB[lock_held]=yes
+  local a
+  if group_down; then
+    JOB[group_down]=yes
+    a="The HA group is stopped (since $(date -d "@${JOB[full_down_at]}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${JOB[full_down_at]}")): roll this job back (action rollback) to start it again from the old master"
+  else
+    a="This job keeps the HA lock until it is rolled back (action rollback): $1"
+  fi
+  JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}"
+}
+
 # rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
 rb_incomplete() {
   JOB[error]=rollback_incomplete
@@ -3123,6 +3142,14 @@ rb_incomplete() {
 }
 
 finish() {   # finish <status>
+  # a job that stopped without undoing what it changed (or with the group stopped) keeps the lock
+  case $1 in fail|cancelled)
+    if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
+      hold_lock "changes were made and not undone"
+    fi ;;
+  rollback_failed)
+    { [ -n "${JOB[unrestored]:-}" ] || group_down || [ "${JOB[error]:-}" = rollback_incomplete ]; } && [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback did not finish" ;;
+  esac
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
     local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-${LAST_ACTION#* } ${LAST_ARGS}}
@@ -3132,7 +3159,7 @@ finish() {   # finish <status>
   JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
   job_write
   # rollback_blocked keeps the lock (a command may still run on a node) until this job is rolled back
-  if [ "$1" = rollback_blocked ]; then lock_edit lock_block_fn; else lock_edit lock_free_fn; fi
+  if [ "$1" = rollback_blocked ] || [ "${JOB[lock_held]:-}" = yes ]; then lock_edit lock_block_fn; else lock_edit lock_free_fn; fi
   close_masters
   log "job ends: $1"
   exit 0
@@ -3141,7 +3168,7 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|auto_rollback|auto_rollback_result|auto_rollback_note) JOB[${kvl%%=*}]=${kvl#*=} ;;
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|auto_rollback|auto_rollback_result|auto_rollback_note) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
 fi
@@ -3408,6 +3435,8 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
   finish rollback_blocked
 fi
+fill_fail "$failed_at"
+write_changes "$((failed_at + 1))"
 JOB[undone]=yes
 RB_NOTE=""
 rollback_all; rb=$?
@@ -3419,6 +3448,8 @@ if [ $rb = 0 ]; then
   fi
   rm -f "$JOB_DIR/restart_pending"
   JOB[auto_rollback_result]=rolled_back
+  JOB[error_action]="Everything this job changed was undone automatically. $(action_for "$FAIL_CODE")"
+  [ "$FAIL_CODE" = cancelled ] && JOB[error_action]="Cancelled: everything this job changed was undone automatically"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi

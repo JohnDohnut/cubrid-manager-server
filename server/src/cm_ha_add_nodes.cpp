@@ -620,7 +620,12 @@ namespace
       }
     if (what == "blocked")
       {
-	*why = "job " + uuid + " stopped with rollback_blocked; roll it back first";
+	/* rollback_blocked, or a job that stopped with its changes not undone or with the HA group stopped */
+	std::map<string, string> job = valid_uuid (uuid) ? key_values (state_of (jobs_root () + "/" + uuid, "job"))
+	  : std::map<string, string> ();
+	*why = "job " + uuid + " stopped (" + (job["status"].empty () ? string ("rollback_blocked") : job["status"])
+	  + (job["error"].empty () ? string ("") : ": " + job["error"])
+	  + (job["group_down"] == "yes" ? string (", the HA group is stopped") : string ("")) + "); roll it back first";
 	return !mine;
       }
     if (what == "starting" && time (NULL) - atol (a.c_str ()) < 60)
@@ -3569,6 +3574,9 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       response["failure"] = f;
     }
   response["undone"] = job["undone"];
+  /* the job keeps the HA lock until it is rolled back (changes not undone, or the HA group stopped) */
+  response["lock_held"] = job["lock_held"] == "yes" || status == "rollback_blocked" || status == "interrupted";
+  response["group_down"] = job["group_down"] == "yes";
   /* the automatic rollback: asked for (yes|no), and what it did (rolled_back, rollback_failed, rollback_blocked, or
      not_run with the reason) */
   response["auto_rollback"] = job["auto_rollback"];
