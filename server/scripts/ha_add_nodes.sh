@@ -46,6 +46,8 @@
 #     --restart-later                 instead: no full restart; the nodes reload and report what needs a restart
 #     --master-active-idle-sec <n>    full restart: the old master counts as stuck when it is not active and nothing
 #                                     in its heartbeat status changed for <n> seconds (default 60)
+#     --repl-verify-sec <n>           each new node has to apply the master's log up to where it was when the check
+#                                     started within <n> seconds (default 300, 30 or more)
 #     --service-heartbeat <yes|no>    the nodes this job sets up (the promoted server, the new nodes) get heartbeat in
 #                                     cubrid.conf [service] service= (yes, the default) or not (no)
 #     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
@@ -114,7 +116,7 @@ ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
-CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes
+CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -143,6 +145,7 @@ while [ $# -gt 0 ]; do
     --confirm-full-restart) CONFIRM_FULL=1; shift ;;
     --restart-later) RESTART_LATER=1; shift ;;
     --master-active-idle-sec) IDLE_SEC=$2; shift 2 ;;
+    --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
     --service-heartbeat) SERVICE_HB=$2; shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -152,6 +155,7 @@ done
 case $ACTION in plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
 [[ $IDLE_SEC =~ ^[0-9]{1,5}$ ]] && [ "$IDLE_SEC" -ge 10 ] || { echo "$PROG: bad --master-active-idle-sec (10 or more)" >&2; exit 2; }
+[[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
 case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
@@ -1218,6 +1222,8 @@ action_for() {
     no_response) echo "Check on the node whether the command still runs" ;;
     no_answer) echo "Check the network and the node" ;;
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
+    repl_not_verified) echo "The new node does not copy or apply the master's log: check its heartbeat status and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back or start replication there" ;;
+    repl_not_caught_up) echo "The new node copies but did not catch up in time: check the network and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back, or check again later with a longer repl_verify_sec" ;;
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
     master_start_stalled) echo "The old master did not become active after the full restart and nothing more was started: check its HA status and logs. Do not start another node first (it would become the master); after the fix start the old master, then the others" ;;
@@ -1822,12 +1828,69 @@ st_verify() {   # <no> <host>: standby, and a log copy from every other ha_node_
         for x in "${want[@]}"; do [[ $OUT == *"Copylogdb $db@$x:"* ]] || missing+=("no copy of $db from $x"); done
       done
     fi
-    [ ${#missing[@]} -eq 0 ] && return 0
+    if [ ${#missing[@]} -eq 0 ]; then
+      for db in "${D[@]}"; do repl_verify "$h" "$db" || return 1; done
+      return 0
+    fi
     last=$(join_by , "${missing[@]}")
     [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
     sleep 3
   done
   fail verify_failed "$h: $last"
+}
+
+# lsa_ge <pageid|offset> <pageid|offset>
+lsa_ge() {
+  local a=$1 b=$2
+  [[ $a =~ ^-?[0-9]+\|-?[0-9]+$ && $b =~ ^-?[0-9]+\|-?[0-9]+$ ]] || return 1
+  [ "${a%|*}" -gt "${b%|*}" ] || { [ "${a%|*}" -eq "${b%|*}" ] && [ "${a#*|}" -ge "${b#*|}" ]; }
+}
+
+# repl_verify <host> <db>: the new node replicates from the master, without writing to the database. Its copylogdb and
+# applylogdb for the master run (heartbeat status), and within REPL_SEC its applier reaches the master's log end as it
+# was at the first look (applyinfo: the applier's saved final LSA, which it saves on its commits). A master that writes
+# nothing gives the applier nothing to save: then both delays at 0 pages (the copy at the master's end, the applier
+# on the copy's last page) count as caught up. The values go to repl_checks (status replication_checks).
+REPL_LINES=()
+repl_put() {   # <host> <db> <verified yes|no> <message>, from the last repl_info output
+  REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$OUT" MASTER_EOF)"$'\t'"$(kv "$OUT" COPIED_APPEND)"$'\t'"$(kv "$OUT" APPLIED_FINAL)"$'\t'"$(kv "$OUT" COPY_DELAY)"$'\t'"$(kv "$OUT" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA")
+  printf '%s\n' "${REPL_LINES[@]}" > "$JOB_DIR/repl_checks.tmp" && mv -f "$JOB_DIR/repl_checks.tmp" "$JOB_DIR/repl_checks"
+}
+repl_verify() {
+  local h=$1 db=$2 dir end me ce cd ad why
+  dir="${N_HOME[$h]}/${db}_$MASTER_HOST"
+  TARGET_LSA=""
+  on_node "$h" 60 0 hb_status
+  [[ $OUT == *"Copylogdb $db@$MASTER_HOST:"* ]] || why="no copylogdb of $db from $MASTER_HOST"
+  [[ $OUT == *"Applylogdb $db@localhost:"*"${db}_$MASTER_HOST "* ]] || why="${why:+$why, }no applylogdb of $db from $MASTER_HOST"
+  if [ -n "${why:-}" ]; then
+    OUT=""; repl_put "$h" "$db" no "$why"
+    fail repl_not_verified "$h: $why"
+    return 1
+  fi
+  end=$(( $(epoch) + REPL_SEC ))
+  while :; do
+    on_node "$h" 60 0 repl_info "$db" "$MASTER_HOST" "$dir"
+    me=$(kv "$OUT" MASTER_EOF); ce=$(kv "$OUT" COPIED_APPEND); cd=$(kv "$OUT" COPY_DELAY); ad=$(kv "$OUT" APPLY_DELAY)
+    [ -z "$TARGET_LSA" ] && [[ $me == *"|"* ]] && TARGET_LSA=$me
+    if [ -n "$TARGET_LSA" ]; then
+      if lsa_ge "$(kv "$OUT" APPLIED_FINAL)" "$TARGET_LSA"; then
+        repl_put "$h" "$db" yes "applied up to the master's log end at the start of the check"; return 0
+      fi
+      if [ "$cd" = 0 ] && [ "$ad" = 0 ] && lsa_ge "$ce" "$TARGET_LSA"; then
+        repl_put "$h" "$db" yes "no delay: the copy is at the master's log end and the applier on the copy's last page"; return 0
+      fi
+    fi
+    if [ "$(epoch)" -ge "$end" ]; then
+      why="did not catch up with $MASTER_HOST in $REPL_SEC s (master log end ${me:-unknown}, copied ${ce:-unknown}, applied $(kv "$OUT" APPLIED_FINAL | sed 's/^$/unknown/'), delay: copy ${cd:-?} pages, apply ${ad:-?} pages)"
+      [ -n "$(kv "$OUT" NOTE)" ] && why+="; applyinfo: $(kv "$OUT" NOTE)"
+      repl_put "$h" "$db" no "$why"
+      fail repl_not_caught_up "$h $db: $why"
+      return 1
+    fi
+    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+    sleep 5
+  done
 }
 
 st_verify_existing() {   # every existing node copies the new slaves' logs

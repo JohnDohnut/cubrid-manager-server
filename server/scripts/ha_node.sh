@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.2
+SCRIPT_VERSION=5.0.0-20261210.3
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -535,6 +535,33 @@ node_up_rest() {
   return $rc
 }
 
+# repl_info <db> <master> <copy folder> : where this node's copy and apply of the master's log stand (cubrid applyinfo
+# -L -r -a -v, as DBA without a password: util_cs.c). One line each: MASTER_EOF, MASTER_STATE (the master's log header,
+# read from the master), COPIED_EOF, COPIED_APPEND (the copied log here), APPLIED_FINAL (the applier's saved final LSA,
+# db_ha_apply_info), COPY_DELAY, APPLY_DELAY (pages: master EOF - copied append, copied EOF - applied final). A part
+# applyinfo could not read is missing (it exits 0 anyway); a broken copied log can keep it from ending: 40 s limit.
+node_repl_info() {
+  local out
+  out=$(timeout 40 cubrid applyinfo -L "$3" -r "$2" -a -v "$1" 2>&1 </dev/null)
+  printf '%s\n' "$out" | awk -F' *: *' '
+    /\*\*\* Applied Info/ { sec="applied"; next }
+    /\*\*\* Copied Active Info/ { sec="copied"; next }
+    /\*\*\* +Active Info/ { sec="master"; next }
+    /\*\*\* Delay in Copying/ { sec="copydelay"; next }
+    /\*\*\* Delay in Applying/ { sec="applydelay"; next }
+    { k=$1; sub(/^ +/, "", k); v=$2; gsub(/ /, "", v) }
+    sec == "applied" && k == "Final LSA" { print "APPLIED_FINAL=" v }
+    sec == "copied" && k == "EOF LSA" { print "COPIED_EOF=" v }
+    sec == "copied" && k == "Append LSA" { print "COPIED_APPEND=" v }
+    sec == "master" && k == "EOF LSA" { print "MASTER_EOF=" v }
+    sec == "master" && k == "HA server state" { print "MASTER_STATE=" v }
+    sec == "copydelay" && k == "Delayed log page count" { print "COPY_DELAY=" v }
+    sec == "applydelay" && k == "Delayed log page count" { print "APPLY_DELAY=" v }'
+  # the first error line, when a part failed
+  printf '%s\n' "$out" | grep -m1 -iE "error|fail|cannot|unable" | sed 's/^/NOTE=/' | cut -c1-300
+  return 0
+}
+
 # undo forms: done when there is nothing left to do (the state may already be the wanted one, e.g. heartbeat stopped)
 node_server_stop_ensure() {   # stop only the ones that run
   local db rc=0 up
@@ -797,6 +824,7 @@ allowed() {
     up_rest) [[ ${1:-} =~ ^[01]$ && ${2:-} =~ ^[01]$ && ${3:-} =~ ^[01]$ ]] && { shift 3; names_ok "$@"; } ;;
     repl) [[ $1 == start || $1 == stop ]] && names_ok "$2" && [ $# -eq 2 ] ;;
     repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
+    repl_info) [ $# -eq 3 ] && names_ok "$1" "$2" && paths_ok "$3" ;;
     busy) [[ $1 =~ ^[a-z_]+$ ]] ;;
     conf_edit) [[ $1 == "$CUBRID/conf/cubrid.conf" || $1 == "$CUBRID/conf/cubrid_ha.conf" ]] && tag_ok "$2" && { shift 2; entries_ok "$@"; } ;;
     dbtxt_put) tag_ok "$1" && names_ok "$2" && paths_ok "$3" "$5" && [[ $4 =~ ^[A-Za-z0-9._:-]+$ ]] && { [ -z "${6:-}" ] || { [[ $6 == file:* ]] && valid_path "${6#file:}"; }; } ;;
@@ -829,6 +857,7 @@ node_dispatch() {
     writable) node_writable "$@" ;;
     realpath) node_realpath "$@" ;;
     mode) node_mode "$@" ;;
+    repl_info) node_repl_info "$@" ;;
     conf_edit) node_conf_edit "$@" ;;
     dbtxt_put) node_dbtxt_put "$@" ;;
     dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;

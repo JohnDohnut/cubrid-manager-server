@@ -2788,7 +2788,8 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * ha_add_nodes: action plan | run | rollback | cleanup
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
- *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no)
+ *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no),
+ *	     repl_verify_sec (30..99999)
  * rollback/cleanup: uuid of the earlier job + the nodes' passwords (new_nodes / existing_nodes as before)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
@@ -2945,6 +2946,15 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 	      return give_up ("invalid master_active_idle_sec (10 or more seconds)");
 	    }
 	  args.insert (args.end (), { "--master-active-idle-sec", idle });
+	}
+      string rvs = req_str (request, "repl_verify_sec");
+      if (!rvs.empty ())
+	{
+	  if (rvs.size () > 5 || rvs.find_first_not_of ("0123456789") != string::npos || std::stoi (rvs) < 30)
+	    {
+	      return give_up ("invalid repl_verify_sec (30 or more seconds)");
+	    }
+	  args.insert (args.end (), { "--repl-verify-sec", rvs });
 	}
       string shb = req_str (request, "service_heartbeat", "yes");
       if (shb != "yes" && shb != "no")
@@ -3390,6 +3400,29 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["restart_pending"] = rp;
   /* per node: the login (C3) and what the script found on it (S2) */
   response["node_checks"] = node_checks_json (state_of (dir, "node_checks"));
+  /* per new node and database: did it replicate from the master (S19), with the applyinfo values it was judged on */
+  Json::Value rc (Json::arrayValue);
+  for (const string &rl : split (state_of (dir, "repl_checks"), '\n'))
+    {
+      vector<string> f = split (rl, '\t');
+      if (f.size () < 9 || f[0].empty ())
+	{
+	  continue;
+	}
+      Json::Value e;
+      e["node"] = f[0];
+      e["db_name"] = f[1];
+      e["replication_verified"] = f[2] == "yes";
+      e["master_eof_lsa"] = f[3];
+      e["copied_append_lsa"] = f[4];
+      e["applied_final_lsa"] = f[5];
+      e["copy_delay_pages"] = f[6];
+      e["apply_delay_pages"] = f[7];
+      e["message"] = f[8];
+      e["target_lsa"] = f.size () > 9 ? f[9] : "";
+      rc.append (e);
+    }
+  response["replication_checks"] = rc;
   Json::Value lost (Json::arrayValue);
   std::istringstream los (job["lost_nodes"]);
   while (los >> x)
