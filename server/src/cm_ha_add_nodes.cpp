@@ -2794,9 +2794,38 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * rollback/cleanup: uuid of the earlier job + the nodes' passwords (new_nodes / existing_nodes as before)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
+ *
+ * ha_apply_config: the same jobs (status, cancel, rollback as for ha_add_nodes), for settings changed on a running HA
+ * group without a new node: plan/run take existing_nodes[], changed_keys[] ({host, file, key}: what the editor
+ * changed), confirm_node_restart / confirm_full_restart / restart_later (yes), master_active_idle_sec,
+ * repl_verify_sec. The script finds what else changed and how to apply each (--mode apply).
  */
+static int ha_job (Json::Value &request, Json::Value &response, bool apply);
+
 int
 ext_ha_add_nodes (Json::Value &request, Json::Value &response)
+{
+  return ha_job (request, response, false);
+}
+
+int
+ext_ha_apply_config (Json::Value &request, Json::Value &response)
+{
+  /* the screen asks the same task for its job's state (uuid, offset) and to cancel it */
+  string action = req_str (request, "action");
+  if (action == "status")
+    {
+      return ext_ha_add_nodes_status (request, response);
+    }
+  if (action == "cancel")
+    {
+      return ext_ha_add_nodes_cancel (request, response);
+    }
+  return ha_job (request, response, true);
+}
+
+static int
+ha_job (Json::Value &request, Json::Value &response, bool apply)
 {
   string action = req_str (request, "action");
   vector<node_in> news, olds;
@@ -2872,9 +2901,58 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
   vector<string> args;
   if (action == "plan" || action == "run")
     {
-      if (news.empty ())
+      if (apply && !news.empty ())
+	{
+	  return give_up ("invalid new_nodes (ha_apply_config adds no node)");
+	}
+      if (!apply && news.empty ())
 	{
 	  return give_up ("invalid or missing new_nodes (at least one)");
+	}
+      if (apply)
+	{
+	  args.insert (args.end (), { "--mode", "apply" });
+	  const Json::Value &ck = request["changed_keys"];
+	  if (!ck.isNull () && !ck.isArray ())
+	    {
+	      return give_up ("invalid changed_keys (an array of {host, file, key})");
+	    }
+	  for (Json::UInt i = 0; ck.isArray () && i < ck.size (); i++)
+	    {
+	      string h = ck[i]["host"].isString () ? ck[i]["host"].asString () : "";
+	      string f = ck[i]["file"].isString () ? ck[i]["file"].asString () : "";
+	      string k = ck[i]["key"].isString () ? ck[i]["key"].asString () : "";
+	      /* key: a [common] key as it is, "[section] key" for another section, the database name for databases.txt,
+	         anything (or nothing) for cubrid_hosts.conf, which is applied as a whole */
+	      string name = k, sec;
+	      if (!k.empty () && k[0] == '[')
+		{
+		  size_t e = k.find ("] ");
+		  sec = e == string::npos ? "" : k.substr (1, e - 1);
+		  name = e == string::npos ? "" : k.substr (e + 2);
+		}
+	      const char *word = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+	      bool key_ok = !name.empty () && name.find_first_not_of (word) == string::npos
+		&& (k[0] != '[' || (!sec.empty () && sec.find_first_not_of (string (word) + "@.-") == string::npos));
+	      if (f == "cubrid_hosts.conf")
+		{
+		  k = "";
+		  key_ok = true;
+		}
+	      else if (f == "databases.txt")
+		{
+		  key_ok = valid_name (k);
+		}
+	      if (!valid_name (h) || (f != "cubrid_ha.conf" && f != "cubrid.conf" && f != "cubrid_hosts.conf" && f != "databases.txt") || !key_ok)
+		{
+		  return give_up ("invalid changed_keys[" + std::to_string (i) + "] (host, file cubrid_ha.conf|cubrid.conf|cubrid_hosts.conf|databases.txt, key)");
+		}
+	      args.insert (args.end (), { "--changed-key", h + ":" + f + ":" + k });
+	    }
+	  if (req_str (request, "confirm_node_restart") == "yes")
+	    {
+	      args.push_back ("--confirm-node-restart");
+	    }
 	}
       uuid = new_uuid ();
       dir = jobs_root () + "/" + uuid;

@@ -100,6 +100,10 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"ha_add_nodes", 0, ext_ha_add_nodes, AU_ADMIN},
   {"ha_add_nodes_status", 0, ext_ha_add_nodes_status, AU_ADMIN},
   {"ha_add_nodes_cancel", 0, ext_ha_add_nodes_cancel, AU_ADMIN},
+  /* applying changed HA settings to a running group: the same script (--mode apply) and the same jobs */
+  {"ha_apply_config", 0, ext_ha_apply_config, AU_ADMIN},
+  {"ha_apply_config_status", 0, ext_ha_add_nodes_status, AU_ADMIN},
+  {"ha_apply_config_cancel", 0, ext_ha_add_nodes_cancel, AU_ADMIN},
 #endif
   {NULL, 0, NULL, 0}
 };

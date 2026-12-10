@@ -28,6 +28,7 @@
 #if !defined(WINDOWS)
 int ext_ha_check_ssh (Json::Value &request, Json::Value &response);
 int ext_ha_add_nodes (Json::Value &request, Json::Value &response);
+int ext_ha_apply_config (Json::Value &request, Json::Value &response);
 int ext_ha_add_nodes_status (Json::Value &request, Json::Value &response);
 int ext_ha_add_nodes_cancel (Json::Value &request, Json::Value &response);
 #endif
