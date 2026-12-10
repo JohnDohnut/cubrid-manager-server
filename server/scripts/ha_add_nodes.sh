@@ -2203,43 +2203,93 @@ lsa_ge() {
   [ "${a%|*}" -gt "${b%|*}" ] || { [ "${a%|*}" -eq "${b%|*}" ] && [ "${a#*|}" -ge "${b#*|}" ]; }
 }
 
-# repl_verify <host> <db>: the new node replicates from the master, without writing to the database. Its copylogdb and
-# applylogdb for the master run (heartbeat status), and within REPL_SEC its applier reaches the master's log end as it
-# was at the first look (applyinfo: the applier's saved final LSA, which it saves on its commits). A master that writes
-# nothing gives the applier nothing to save: then both delays at 0 pages (the copy at the master's end, the applier
-# on the copy's last page) count as caught up. The values go to repl_checks (status replication_checks).
-REPL_LINES=()
-repl_put() {   # <host> <db> <verified yes|no> <message>, from the last repl_info output
-  REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$OUT" MASTER_EOF)"$'\t'"$(kv "$OUT" COPIED_APPEND)"$'\t'"$(kv "$OUT" APPLIED_FINAL)"$'\t'"$(kv "$OUT" COPY_DELAY)"$'\t'"$(kv "$OUT" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA")
+# repl_verify <host> <db>: the node replicates from the master, without writing to the database.
+# - Its copylogdb and applylogdb for the master run and keep their pids while it is checked (heartbeat status): a
+#   restart starts the check again; a second one fails (a process that dies and is started again applies nothing).
+# - Within REPL_SEC its applier reaches the master's log end as it was at the first look (applyinfo: the Final LSA
+#   the applier saves). The applier saves it only when it applied rows (log_applier.c la_check_time_commit), so a
+#   master that writes nothing leaves it behind. Then the copied log itself is read (applyinfo -p): when no
+#   replication record (LOG_REPLICATION_DATA 39, LOG_REPLICATION_STATEMENT 40) lies between the lower of the saved
+#   Required and Final LSA and that log end, and the copy has reached it, there is nothing to apply.
+# - It passes only after the pids stayed the same for REPL_STABLE_SEC.
+# The values go to repl_checks (status replication_checks; basis applied_lsa or no_replication_records).
+REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20
+repl_put() {   # <host> <db> <verified yes|no> <message> [<basis>], from the last repl_info output
+  REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$OUT" MASTER_EOF)"$'\t'"$(kv "$OUT" COPIED_APPEND)"$'\t'"$(kv "$OUT" APPLIED_FINAL)"$'\t'"$(kv "$OUT" COPY_DELAY)"$'\t'"$(kv "$OUT" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA"$'\t'"${5:-}")
   printf '%s\n' "${REPL_LINES[@]}" > "$JOB_DIR/repl_checks.tmp" && mv -f "$JOB_DIR/repl_checks.tmp" "$JOB_DIR/repl_checks"
 }
+lsa_lt() { ! lsa_ge "$1" "$2"; }
+# repl_pids <host> <db>: "<copylogdb pid> <applylogdb pid>" of the replication from the master ("none" when missing)
+repl_pids() {
+  local c a
+  on_node "$1" 60 0 hb_status
+  c=$(printf '%s\n' "$OUT" | sed -n "s|^[[:space:]]*Copylogdb $2@$MASTER_HOST:.* (pid \([0-9]*\),.*|\1|p" | head -1)
+  a=$(printf '%s\n' "$OUT" | sed -n "s|^[[:space:]]*Applylogdb $2@localhost:.*/$2_$MASTER_HOST (pid \([0-9]*\),.*|\1|p" | head -1)
+  printf '%s %s' "${c:-none}" "${a:-none}"
+}
+# repl_nothing_to_apply <host> <db> <dir> <from lsa> <to lsa>: no replication record in [from, to) of the copied log
+repl_nothing_to_apply() {
+  local h=$1 db=$2 dir=$3 from=$4 to=$5 fp tp pg off ty
+  fp=${from%|*} tp=${to%|*}
+  [ $(( tp - fp )) -le "$REPL_SCAN_MAX" ] || { SCAN_NOTE="more than $REPL_SCAN_MAX pages to read"; return 1; }
+  on_node "$h" 600 0 repl_scan "$db" "$dir" "$fp" "$tp" || { SCAN_NOTE="the copied log could not be read"; return 1; }
+  if [[ $OUT == *SCAN_FAILED* ]]; then SCAN_NOTE="a page of the copied log could not be read ($(printf '%s\n' "$OUT" | grep -m1 SCAN_FAILED))"; return 1; fi
+  while read -r _ pg off ty; do
+    [ -n "$ty" ] || continue
+    lsa_ge "$pg|$off" "$from" && lsa_lt "$pg|$off" "$to" || continue
+    if [ "$ty" = 39 ] || [ "$ty" = 40 ]; then SCAN_NOTE="replication record (type $ty) at $pg|$off not applied yet"; return 1; fi
+  done < <(printf '%s\n' "$OUT" | grep '^REC ')
+  return 0
+}
 repl_verify() {
-  local h=$1 db=$2 dir end me ce cd ad why
+  local h=$1 db=$2 dir end me ce cd ad af ar why pids pids0 restarts=0 stable_since from info
   dir="${N_HOME[$h]:-${N_COPYBASE[$h]}}/${db}_$MASTER_HOST"
-  TARGET_LSA=""
-  on_node "$h" 60 0 hb_status
-  [[ $OUT == *"Copylogdb $db@$MASTER_HOST:"* ]] || why="no copylogdb of $db from $MASTER_HOST"
-  [[ $OUT == *"Applylogdb $db@localhost:"*"${db}_$MASTER_HOST "* ]] || why="${why:+$why, }no applylogdb of $db from $MASTER_HOST"
-  if [ -n "${why:-}" ]; then
+  TARGET_LSA="" SCAN_NOTE=""
+  pids0=$(repl_pids "$h" "$db")
+  if [[ $pids0 == *none* ]]; then
+    why=""; [[ ${pids0% *} == none ]] && why="no copylogdb of $db from $MASTER_HOST"
+    [[ ${pids0#* } == none ]] && why="${why:+$why, }no applylogdb of $db from $MASTER_HOST"
     OUT=""; repl_put "$h" "$db" no "$why"
     fail repl_not_verified "$h: $why"
     return 1
   fi
+  stable_since=$(epoch)
   end=$(( $(epoch) + REPL_SEC ))
   while :; do
     on_node "$h" 60 0 repl_info "$db" "$MASTER_HOST" "$dir"
-    me=$(kv "$OUT" MASTER_EOF); ce=$(kv "$OUT" COPIED_APPEND); cd=$(kv "$OUT" COPY_DELAY); ad=$(kv "$OUT" APPLY_DELAY)
-    [ -z "$TARGET_LSA" ] && [[ $me == *"|"* ]] && TARGET_LSA=$me
-    if [ -n "$TARGET_LSA" ]; then
-      if lsa_ge "$(kv "$OUT" APPLIED_FINAL)" "$TARGET_LSA"; then
-        repl_put "$h" "$db" yes "applied up to the master's log end at the start of the check"; return 0
+    info=$OUT
+    pids=$(repl_pids "$h" "$db")
+    OUT=$info
+    if [ "$pids" != "$pids0" ]; then
+      restarts=$(( restarts + 1 ))
+      if [ "$restarts" -ge 2 ] || [[ $pids == *none* ]]; then
+        why="the replication processes of $db from $MASTER_HOST restarted while they were checked (copylogdb, applylogdb pids: $pids0 then $pids)"
+        repl_put "$h" "$db" no "$why"
+        fail repl_not_verified "$h: $why"
+        return 1
       fi
-      if [ "$cd" = 0 ] && [ "$ad" = 0 ] && lsa_ge "$ce" "$TARGET_LSA"; then
-        repl_put "$h" "$db" yes "no delay: the copy is at the master's log end and the applier on the copy's last page"; return 0
+      log "$h: $db replication processes restarted ($pids0 -> $pids): the check starts again"
+      pids0=$pids TARGET_LSA="" stable_since=$(epoch)
+    fi
+    me=$(kv "$OUT" MASTER_EOF); ce=$(kv "$OUT" COPIED_APPEND); cd=$(kv "$OUT" COPY_DELAY); ad=$(kv "$OUT" APPLY_DELAY)
+    af=$(kv "$OUT" APPLIED_FINAL); ar=$(kv "$OUT" APPLIED_REQUIRED)
+    [ -z "$TARGET_LSA" ] && [[ $me == *"|"* ]] && TARGET_LSA=$me
+    if [ -n "$TARGET_LSA" ] && [ $(( $(epoch) - stable_since )) -ge "$REPL_STABLE_SEC" ]; then
+      if lsa_ge "$af" "$TARGET_LSA"; then
+        repl_put "$h" "$db" yes "applied up to the master's log end at the start of the check" applied_lsa; return 0
+      fi
+      if [ "$cd" = 0 ] && lsa_ge "$ce" "$TARGET_LSA" && [[ $af == *"|"* ]]; then
+        from=$af; [[ $ar == *"|"* ]] && lsa_lt "$ar" "$af" && from=$ar
+        SCAN_NOTE=""
+        if repl_nothing_to_apply "$h" "$db" "$dir" "$from" "$TARGET_LSA"; then
+          repl_put "$h" "$db" yes "the copy reached the master's log end and the copied log has no replication record between $from and $TARGET_LSA (the applier saves its position only when it applies rows)" no_replication_records
+          return 0
+        fi
       fi
     fi
     if [ "$(epoch)" -ge "$end" ]; then
-      why="did not catch up with $MASTER_HOST in $REPL_SEC s (master log end ${me:-unknown}, copied ${ce:-unknown}, applied $(kv "$OUT" APPLIED_FINAL | sed 's/^$/unknown/'), delay: copy ${cd:-?} pages, apply ${ad:-?} pages)"
+      why="did not catch up with $MASTER_HOST in $REPL_SEC s (master log end ${me:-unknown}, copied ${ce:-unknown}, applied ${af:-unknown}, delay: copy ${cd:-?} pages, apply ${ad:-?} pages)"
+      [ -n "$SCAN_NOTE" ] && why+="; $SCAN_NOTE"
       [ -n "$(kv "$OUT" NOTE)" ] && why+="; applyinfo: $(kv "$OUT" NOTE)"
       repl_put "$h" "$db" no "$why"
       fail repl_not_caught_up "$h $db: $why"

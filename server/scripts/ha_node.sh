@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.5
+SCRIPT_VERSION=5.0.0-20261210.6
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -555,6 +555,7 @@ node_repl_info() {
     /\*\*\* Delay in Applying/ { sec="applydelay"; next }
     { k=$1; sub(/^ +/, "", k); v=$2; gsub(/ /, "", v) }
     sec == "applied" && k == "Final LSA" { print "APPLIED_FINAL=" v }
+    sec == "applied" && k == "Required LSA" { print "APPLIED_REQUIRED=" v }
     sec == "copied" && k == "EOF LSA" { print "COPIED_EOF=" v }
     sec == "copied" && k == "Append LSA" { print "COPIED_APPEND=" v }
     sec == "master" && k == "EOF LSA" { print "MASTER_EOF=" v }
@@ -628,6 +629,19 @@ node_hb_restart() {
     node_detached cubrid heartbeat stop || return 1
   fi
   node_ha_start
+}
+
+# repl_scan <db> <copy folder> <first page> <last page> : the log records of those pages of the copied log
+# (cubrid applyinfo -L -p: one "offset:NNNN (tid:.. ... type:T)" line per record that starts on the page,
+# log_applier.c), as "REC <page> <offset> <type>"; "SCAN_FAILED <page>" when a page could not be read
+node_repl_scan() {
+  local db=$1 dir=$2 p out
+  for (( p = $3; p <= $4; p++ )); do
+    out=$(timeout 30 cubrid applyinfo -L "$dir" -p "$p" "$db" 2>&1 </dev/null)
+    if ! printf '%s\n' "$out" | grep -q "^Log page $p "; then echo "SCAN_FAILED $p"; continue; fi
+    printf '%s\n' "$out" | sed -n "s/^offset:0*\([0-9][0-9]*\) (.* type:\([0-9]*\)).*/REC $p \1 \2/p"
+  done
+  return 0
 }
 
 # undo forms: done when there is nothing left to do (the state may already be the wanted one, e.g. heartbeat stopped)
@@ -893,6 +907,7 @@ allowed() {
     repl) [[ $1 == start || $1 == stop ]] && names_ok "$2" && [ $# -eq 2 ] ;;
     repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
     repl_info) [ $# -eq 3 ] && names_ok "$1" "$2" && paths_ok "$3" ;;
+    repl_scan) [ $# -eq 4 ] && names_ok "$1" && paths_ok "$2" && [[ $3 =~ ^[0-9]{1,15}$ && $4 =~ ^[0-9]{1,15}$ ]] ;;
     apply_probe) names_ok "$@" ;;
     apply_mark|hb_restart) [ $# -eq 0 ] ;;
     busy) [[ $1 =~ ^[a-z_]+$ ]] ;;
@@ -928,6 +943,7 @@ node_dispatch() {
     realpath) node_realpath "$@" ;;
     mode) node_mode "$@" ;;
     repl_info) node_repl_info "$@" ;;
+    repl_scan) node_repl_scan "$@" ;;
     apply_probe) node_apply_probe "$@" ;;
     apply_mark) node_apply_mark ;;
     hb_restart) node_hb_restart ;;

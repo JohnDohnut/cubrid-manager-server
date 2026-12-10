@@ -3516,6 +3516,9 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       e["apply_delay_pages"] = f[7];
       e["message"] = f[8];
       e["target_lsa"] = f.size () > 9 ? f[9] : "";
+      /* applied_lsa: the saved Final LSA reached the target; no_replication_records: the copied log has nothing to
+         apply between the saved position and the target (an idle master) */
+      e["basis"] = f.size () > 10 ? f[10] : "";
       rc.append (e);
     }
   response["replication_checks"] = rc;
