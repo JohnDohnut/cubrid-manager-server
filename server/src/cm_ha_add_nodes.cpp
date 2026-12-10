@@ -2790,7 +2790,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
  *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no),
- *	     repl_verify_sec (30..99999)
+ *	     repl_verify_sec (30..99999), auto_rollback (yes|no, default no)
  * rollback/cleanup: uuid of the earlier job + the nodes' passwords (new_nodes / existing_nodes as before)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
@@ -2798,7 +2798,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * ha_apply_config: the same jobs (status, cancel, rollback as for ha_add_nodes), for settings changed on a running HA
  * group without a new node: plan/run take existing_nodes[], changed_keys[] ({host, file, key}: what the editor
  * changed), confirm_node_restart / confirm_full_restart / restart_later (yes), master_active_idle_sec,
- * repl_verify_sec. The script finds what else changed and how to apply each (--mode apply).
+ * repl_verify_sec, auto_rollback. The script finds what else changed and how to apply each (--mode apply).
  */
 static int ha_job (Json::Value &request, Json::Value &response, bool apply);
 
@@ -3041,6 +3041,17 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  return give_up ("invalid service_heartbeat (yes or no)");
 	}
       args.insert (args.end (), { "--service-heartbeat", shb });
+      /* on failure or cancel, undo what the job changed (not after master_start_stalled, nor on top of a command that
+         may still run: the plan's auto_rollback says so) */
+      string ar = req_str (request, "auto_rollback", "no");
+      if (ar != "yes" && ar != "no")
+	{
+	  return give_up ("invalid auto_rollback (yes or no)");
+	}
+      if (ar == "yes")
+	{
+	  args.push_back ("--auto-rollback");
+	}
       for (node_in &n : news)
 	{
 	  args.insert (args.end (), { "--new", n.role + ":" + n.host + ":" + n.port + ":" + n.user });
@@ -3558,6 +3569,11 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       response["failure"] = f;
     }
   response["undone"] = job["undone"];
+  /* the automatic rollback: asked for (yes|no), and what it did (rolled_back, rollback_failed, rollback_blocked, or
+     not_run with the reason) */
+  response["auto_rollback"] = job["auto_rollback"];
+  response["auto_rollback_result"] = job["auto_rollback_result"];
+  response["auto_rollback_note"] = job["auto_rollback_note"];
   /* what the job has changed so far, in order (nothing is undone by itself) */
   Json::Value changes (Json::arrayValue);
   for (const string &cl : split (state_of (dir, "changes"), '\n'))

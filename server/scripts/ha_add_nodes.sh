@@ -2237,8 +2237,8 @@ write_plan_apply() {
       [ "$AP_OVERALL" = 4 ] && cr+=(confirm_full_restart)
       { [ "$AP_OVERALL" = 2 ] || [ "$AP_OVERALL" = 3 ]; } && cr+=(confirm_node_restart)
     fi
-    printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s}\n' "$(json_arr "${cr[@]}")" \
-      "$(diff_json "${ENV_MISMATCH[@]}")" "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")" "$(json_arr "${WARN[@]}")"
+    printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s,"auto_rollback":%s}\n' "$(json_arr "${cr[@]}")" \
+      "$(diff_json "${ENV_MISMATCH[@]}")" "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")" "$(json_arr "${WARN[@]}")" "$(auto_rollback_json)"
   } > "$tmp"
   set +f
   mv -f "$tmp" "$JOB_DIR/plan"
@@ -2798,6 +2798,20 @@ json_str() {
   s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; s=${s//$'\r'/}
   printf '"%s"' "$s"
 }
+# the failures that the automatic rollback leaves alone (status auto_rollback_note, plan auto_rollback.not_undone)
+AR_STALLED_WHY="master_start_stalled: the old master did not become active after the full restart; undoing would start the other nodes first and one of them would become the master, so the job stops there"
+AR_BLOCKED_WHY="no_response or a lost connection under a command that may still run on a node: nothing is undone on top of it (rollback_blocked) until the command has ended there"
+# auto_rollback_json: the plan's view of the automatic rollback (run with auto_rollback=yes)
+auto_rollback_json() {
+  local grp=false why
+  [ "$FULL_RESTART" = 1 ] && grp=true
+  if [ "$grp" = true ]; then why="undoing a full restart stops every node of the HA group and starts it again (the same stop as the full restart)"
+  elif [ "$MODE" = apply ]; then why="undoing starts HA again only on a node where it does not run; the settings files are not changed by this task"
+  else why="undoing stops the new nodes and puts the existing nodes' settings back with a reload; the running nodes keep running"
+  fi
+  printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s}]}' \
+    "$([ "$AUTO_ROLLBACK" = 1 ] && echo true || echo false)" "$grp" "$(json_str "$why")" "$(json_str "$AR_STALLED_WHY")" "$(json_str "$AR_BLOCKED_WHY")"
+}
 json_arr() { local first=1 x; printf '['; for x in "$@"; do [ $first = 1 ] || printf ','; first=0; json_str "$x"; done; printf ']'; }
 
 diff_json() {   # diff_json "host<TAB>key<TAB>value<TAB>local value"... : [{"host","key","value","local_value"}]
@@ -2999,7 +3013,7 @@ write_plan() {
       printf '{"host":%s,"service":%s,"after":%s}' "$(json_str "$x")" "$(json_str "$cur")" "$(json_str "$after")"
     done
     printf ']}'
-    printf ',"warnings":%s,"steps":[' "$(json_arr "${WARN[@]}")"
+    printf ',"warnings":%s,"auto_rollback":%s,"steps":[' "$(json_arr "${WARN[@]}")" "$(auto_rollback_json)"
     for i in "${!S_ID[@]}"; do
       [ "$i" = 0 ] || printf ','
       printf '{"no":%s,"stage":%s,"id":%s,"title":%s,"node":%s,"db":%s,"actor":"script"}' "$((i + 1))" "$(json_str "${S_STAGE[$i]}")" \
@@ -3053,12 +3067,13 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at) JOB[${kvl%%=*}]=${kvl#*=} ;;
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|auto_rollback|auto_rollback_result|auto_rollback_note) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
 fi
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
+if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then JOB[auto_rollback]=$([ "$AUTO_ROLLBACK" = 1 ] && echo yes || echo no); fi
 # the step table first, so the first state the manager sees already has a running step
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then
   S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
@@ -3306,30 +3321,37 @@ JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; job_write
 # the old master did not become active: nothing is undone on top of it (the undo would start the other nodes)
 if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ]; then
   # stop where it failed: report the step, the cause and everything changed so far; undo only on request
+  if [ "$AUTO_ROLLBACK" = 1 ]; then
+    JOB[auto_rollback_result]=not_run; JOB[auto_rollback_note]=$AR_STALLED_WHY
+  fi
   report_stop "$failed_at"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi
-JOB[undone]=yes
 if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
   # and calls rollback (the lock stays until then)
+  JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
   finish rollback_blocked
 fi
+JOB[undone]=yes
 RB_NOTE=""
 rollback_all; rb=$?
 if [ $rb = 0 ]; then
   if ! rb_check_ha; then
-    JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly
+    JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly JOB[auto_rollback_result]=rollback_failed
     JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
     finish rollback_failed
   fi
   rm -f "$JOB_DIR/restart_pending"
+  JOB[auto_rollback_result]=rolled_back
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi
+JOB[undone]=partly
 [ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
-[ $rb = 2 ] && finish rollback_blocked
+if [ $rb = 2 ]; then JOB[auto_rollback_result]=rollback_blocked; finish rollback_blocked; fi
+JOB[auto_rollback_result]=rollback_failed
 JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
 finish rollback_failed
 }
