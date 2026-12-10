@@ -1806,6 +1806,39 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
   fi
 }
 
+# ha_live <host>: HA really runs there. Its node state is known (a cub_master left after heartbeat stop still prints
+# "HA-Node Info (current <host>, state unknown)" without processes), every database of the job has its server
+# registered under heartbeat, with a copylogdb from each other node of the node list (replicas are no source).
+# HA_LIVE_NOTE says what is missing.
+ha_live() {
+  local h=$1 st db x missing=""
+  HA_LIVE_NOTE=""
+  on_node "$h" 60 0 hb_status
+  st=$(printf '%s\n' "$OUT" | sed -n 's/.*HA-Node Info (current [^,]*, state \([a-z_-]*\)).*/\1/p' | head -1)
+  if [ -z "$st" ] || [ "$st" = unknown ]; then HA_LIVE_NOTE="node state ${st:-none}"; return 1; fi
+  for db in "${D[@]}"; do
+    printf '%s\n' "$OUT" | grep -qE "^[[:space:]]*Server $db \(pid [0-9]+, state registered" || missing+=" server $db"
+    for x in $(printf '%s\n' "$OUT" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority [0-9]*, state \([a-z_-]*\)).*/\1 \2/p' | awk -v me="$h" '$1 != me && $2 != "replica" { print $1 }'); do
+      [[ $OUT == *"Copylogdb $db@$x:"* ]] || missing+=" copylogdb $db@$x"
+    done
+  done
+  [ -z "$missing" ] || { HA_LIVE_NOTE="state $st, missing:$missing"; return 1; }
+  return 0
+}
+
+# rb_check_ha: after a rollback, the nodes that ran HA before run it again (up to 60 s each to register); RB_NOTE
+rb_check_ha() {
+  local h i bad=""
+  [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
+  for h in "${EX_HOST[@]}" $( [ "${JOB[case]:-0}" = 1 ] || [ "${JOB[case]:-0}" = 2 ] || echo "$L"); do
+    for i in $(seq 1 12); do ha_live "$h" && break; sleep 5; done
+    ha_live "$h" || bad+="${bad:+; }$h: HA does not run after the rollback ($HA_LIVE_NOTE)"
+  done
+  [ -z "$bad" ] && return 0
+  RB_NOTE="${RB_NOTE:+$RB_NOTE; }$bad"
+  return 1
+}
+
 # undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/gateway/db,db; the old master first). Runs after
 # every file is back (the undo log runs backwards). Every node that still runs HA stops first (replicas, slaves, the
 # old master last; the same stop as the full restart, the manager keeps running): a running cub_master keeps the names and the log
@@ -1844,7 +1877,7 @@ group_start() {
   for s in "${specs[@]}"; do
     h=${s%%/*}
     if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || return 1
-    elif ! ha_runs "$h"; then on_node "$h" 600 0 ha_start || return 1
+    elif ! ha_live "$h"; then on_node "$h" 600 0 ha_start || return 1
     fi
     IFS=/ read -r _ b m g o <<< "$s"
     on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ } || return 1
@@ -1984,12 +2017,12 @@ ap_detect() {
         [ "${x:0:${#want}}" = "$want" ] || ap_add "$h" cubrid_ha.conf ha_node_list "$x" "${fv[ha_node_list]:-}" process
       fi
     fi
-    # the ping hosts
+    # the ICMP ping hosts (the running TCP list is not read: ha_tcp_ping_hosts comes from the editor or the file time)
     rset=$(printf '%s\n' "$out" | sed -n 's/^RUN_PING //p' | sorted_words)
-    if [ -n "${fv[ha_ping_hosts]:-}" ]; then fset=$(printf '%s' "${fv[ha_ping_hosts]}" | tr ':,' '  ' | sorted_words); k=ha_ping_hosts
-    else fset=$(printf '%s' "${fv[ha_tcp_ping_hosts]:-}" | tr ',' '\n' | sed 's/:.*//' | sorted_words); k=ha_tcp_ping_hosts
+    fset=$(printf '%s' "${fv[ha_ping_hosts]:-}" | tr ':,' '  ' | sorted_words)
+    if [ "$(kv "$out" MASTER_START)" != 0 ] && [ "$rset" != "$fset" ] && ! { [ -z "$fset" ] && [[ $out == *RUN_TCP_PING_LISTED* ]]; }; then
+      ap_add "$h" cubrid_ha.conf ha_ping_hosts "$rset" "${fv[ha_ping_hosts]:-}" process
     fi
-    [ "$(kv "$out" MASTER_START)" != 0 ] && [ "$rset" != "$fset" ] && ap_add "$h" cubrid_ha.conf "$k" "$rset" "${fv[$k]:-}" process
     # the replication processes' command lines: the log copy folder, the copy mode, the applier's memory
     base=${fv[ha_copy_log_base]:-${N_CUBDB[$h]:-$CUBRID_DATABASES}}; base=${base%/}
     local nl=($(list_hosts "${fv[ha_node_list]:-}")) sm=() replica=0
@@ -2089,8 +2122,7 @@ st_apply_reload() {   # <no> <host>
 node_up() {
   local h=$1 b m g o
   IFS=/ read -r _ b m g o <<< "$2"
-  on_node "$h" 60 0 hb_status
-  if [[ $OUT != *"HA-Node Info"* ]]; then on_node "$h" 600 0 ha_start || return 1; fi
+  if ! ha_live "$h"; then on_node "$h" 600 0 ha_start || return 1; fi
   on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ }
 }
 
@@ -2986,6 +3018,8 @@ if [ "$ACTION" = rollback ]; then
   fi
   for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do NODE_LOCAL[$h]=0; done
   NODE_LOCAL[$L]=1
+  # the job's databases (the undo forms and the HA check after the rollback look at them)
+  [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
   # a job that was killed (interrupted): the command it had in flight may still run there. Like a lost connection,
   # that node is checked (busy) before its first undo, and the rollback is blocked while the command runs
   if [ "${PREV_STATUS:-}" = interrupted ] || [ "${PREV_STATUS:-}" = running ]; then
@@ -3002,7 +3036,10 @@ if [ "$ACTION" = rollback ]; then
   RB_NOTE=""
   rollback_all; rb=$?
   # the name files are back as the running cub_masters read them
-  [ $rb = 0 ] && { rm -f "$JOB_DIR/restart_pending"; finish rolled_back; }
+  if [ $rb = 0 ]; then
+    rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; finish rolled_back; }
+    JOB[error]=rollback_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
+  fi
   JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_NOTE:+; $RB_NOTE}"
   [ $rb = 2 ] && finish rollback_blocked
   finish rollback_failed
@@ -3201,6 +3238,9 @@ fi
 RB_NOTE=""
 rollback_all; rb=$?
 if [ $rb = 0 ]; then
+  if ! rb_check_ha; then
+    JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly; finish rollback_failed
+  fi
   rm -f "$JOB_DIR/restart_pending"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail

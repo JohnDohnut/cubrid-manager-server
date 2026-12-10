@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.7
+SCRIPT_VERSION=5.0.0-20261210.8
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -600,7 +600,11 @@ node_apply_probe() {
   timeout 30 cubrid heartbeat status </dev/null 2>/dev/null | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority \([0-9]*\), state \([a-z_-]*\)).*/RUN_NODE \1 \2 \3/p'
   # 11.4: " HA-Ping Host Info (PING check enabled)" then "   <host>  <result>"; develop: a table with a "hostname" head
   # and rules of = and -; TCP ping hosts: "<host> <port> <result>"
-  timeout 30 cub_commdb -p </dev/null 2>/dev/null | awk '/Ping Host Info/ { on=1; next } on && NF >= 2 && $1 != "hostname" && $1 !~ /^[-=*]/ { print "RUN_PING " $1 }'
+  # RUN_PING: ICMP ping hosts only. The TCP list ("HA TCP Ping Host Info", 11.4 "HA-Ping Host/Port Info (TCP PING
+  # check ...)") is not read: its line form differs
+  # between versions, so ha_tcp_ping_hosts is found only from the editor's keys or the file's time
+  timeout 30 cub_commdb -p </dev/null 2>/dev/null | awk '/Ping Host/ && /TCP/ { on=0; tcp=1; next } /Ping Host/ { on=1; next }
+    on && NF >= 2 && $1 != "hostname" && $1 !~ /^[-=*]/ { print "RUN_PING " $1 } END { if (tcp) print "RUN_TCP_PING_LISTED" }'
   for f in /proc/[0-9]*; do
     [ -O "$f" ] || continue
     c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
