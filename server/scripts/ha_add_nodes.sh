@@ -2468,12 +2468,16 @@ build_steps() {
     step_add S20 verify_existing "Check that the existing nodes copy the new slaves' logs" "" ""
   fi
   step_add S21 cleanup "Remove the backup files" "" ""
-  # the copies of the setting files as applied, for the next settings apply (ha_apply_config compares with them)
-  if [ "$START_HA" = 1 ]; then
-    for h in $(existing_order) "${NEW_HOST[@]}"; do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
+  # the copies of the setting files as applied, for the next settings apply (ha_apply_config compares with them):
+  # only on the nodes this job (re)started, whose processes run on every line of their files. A node that only
+  # reloaded keeps no new copy: a value edited by hand before the job and not applied stays visible to the next plan
+  local marks=()
+  if [ "$FULL_RESTART" = 1 ]; then marks=($(existing_order) "${NEW_HOST[@]}")
   else
-    for h in $(existing_order); do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
+    [ "$LOCAL_STATE" = single ] && marks+=("$L")
+    [ "$START_HA" = 1 ] && marks+=("${NEW_HOST[@]}")
   fi
+  for h in "${marks[@]}"; do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
 }
 
 run_step() {   # run_step <index>
