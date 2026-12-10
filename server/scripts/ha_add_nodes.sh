@@ -1919,6 +1919,8 @@ ha_live() {
     printf '%s\n' "$OUT" | grep -qE "^[[:space:]]*Server $db \(pid [0-9]+, state registered" || missing+=" server $db"
     for x in $(printf '%s\n' "$OUT" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority [0-9]*, state \([a-z_-]*\)).*/\1 \2/p' | awk -v me="$h" '$1 != me && $2 != "replica" { print $1 }'); do
       [[ $OUT == *"Copylogdb $db@$x:"* ]] || missing+=" copylogdb $db@$x"
+      # and its applier (registered under heartbeat: a stopped or failed one leaves no line)
+      printf '%s\n' "$OUT" | grep -qE "^[[:space:]]*Applylogdb $db@localhost:.*/${db}_$x \(pid [0-9]+, state registered" || missing+=" applylogdb $db from $x"
     done
   done
   [ -z "$missing" ] || { HA_LIVE_NOTE="state $st, missing:$missing"; return 1; }
