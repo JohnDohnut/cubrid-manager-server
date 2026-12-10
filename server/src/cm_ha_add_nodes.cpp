@@ -2806,10 +2806,15 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * repl_verify_sec, auto_rollback. The script finds what else changed and how to apply each (--mode apply).
  */
 static int ha_job (Json::Value &request, Json::Value &response, bool apply);
+static int ha_jobs (Json::Value &response);
 
 int
 ext_ha_add_nodes (Json::Value &request, Json::Value &response)
 {
+  if (req_str (request, "action") == "jobs")
+    {
+      return ha_jobs (response);
+    }
   return ha_job (request, response, false);
 }
 
@@ -2826,7 +2831,84 @@ ext_ha_apply_config (Json::Value &request, Json::Value &response)
     {
       return ext_ha_add_nodes_cancel (request, response);
     }
+  if (action == "jobs")
+    {
+      return ha_jobs (response);
+    }
   return ha_job (request, response, true);
+}
+
+/*
+ * action=jobs (both tasks): the jobs of this host's manager that hold the HA lock (running, interrupted,
+ * rollback_blocked, stopped with changes not undone or with the HA group stopped), so the screen can open one again
+ * and roll it back; plus the HA group lock line on this host (a job of this or another node's manager) and the local
+ * lock line.
+ */
+static int
+ha_jobs (Json::Value &response)
+{
+  Json::Value list (Json::arrayValue);
+  string root = jobs_root ();
+  DIR *dp = opendir (root.c_str ());
+  struct dirent *e;
+  while (dp != NULL && (e = readdir (dp)) != NULL)
+    {
+      string u = e->d_name;
+      if (!valid_uuid (u))
+	{
+	  continue;
+	}
+      std::map<string, string> job = key_values (state_of (root + "/" + u, "job"));
+      string st = job["status"];
+      if (st.empty ())
+	{
+	  continue;
+	}
+      bool alive = proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"] && !job["pid_start"].empty ();
+      if (st == "running" && !alive)
+	{
+	  st = "interrupted";
+	}
+      bool holds = alive || job["lock_held"] == "yes" || st == "rollback_blocked"
+	|| (st == "interrupted" && job["action"] != "plan" && job["action"] != "cleanup");
+      if (!holds)
+	{
+	  continue;
+	}
+      Json::Value j;
+      j["uuid"] = u;
+      j["task"] = job["task"].empty () ? string ("ha_add_nodes") : job["task"];
+      j["action"] = job["action"];
+      j["job_status"] = st;
+      j["error"] = job["error"];
+      j["message"] = job["message"];
+      j["group_down"] = job["group_down"] == "yes";
+      j["started_at"] = atoi (job["started_at"].c_str ());
+      j["ended_at"] = atoi (job["ended_at"].c_str ());
+      list.append (j);
+    }
+  if (dp != NULL)
+    {
+      closedir (dp);
+    }
+  response["jobs"] = list;
+  string gl, ll;
+  read_file (root + "/group_lock", &gl);
+  read_file (root + "/lock", &ll);
+  std::istringstream gs (gl);
+  string gh, gu, gt, ge;
+  gs >> gh >> gu >> gt >> ge;
+  Json::Value g;
+  if (!gu.empty ())
+    {
+      g["host"] = gh;
+      g["uuid"] = gu;
+      g["task"] = gt;
+      g["since"] = atoi (ge.c_str ());
+    }
+  response["group_lock"] = g;
+  response["lock"] = trim (ll);
+  return build_server_header (response, ERR_NO_ERROR, "none");
 }
 
 static int
@@ -3048,6 +3130,11 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       args.insert (args.end (), { "--service-heartbeat", shb });
       /* on failure or cancel, undo what the job changed (not after master_start_stalled, nor on top of a command that
          may still run: the plan's auto_rollback says so) */
+      /* the HA group lock of ended jobs left on nodes (the plan lists stale_locks): taken over when confirmed */
+      if (req_str (request, "clear_stale_locks") == "yes")
+	{
+	  args.push_back ("--clear-stale-locks");
+	}
       string ar = req_str (request, "auto_rollback", "no");
       if (ar != "yes" && ar != "no")
 	{
@@ -3238,6 +3325,29 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
   int lr = lock_reserve (uuid, &why, &lock_prev);
   if (lr > 0)
     {
+      /* the job that holds this host's lock, so the screen can open it again (and roll it back) */
+      string lc, w, lu;
+      read_file (jobs_root () + "/lock", &lc);
+      std::istringstream ls (lc);
+      ls >> w >> lu;
+      if (valid_uuid (lu))
+	{
+	  std::map<string, string> hj = key_values (state_of (jobs_root () + "/" + lu, "job"));
+	  string hst = hj["status"];
+	  if (hst == "running" && proc_start ((pid_t) atoi (hj["pid"].c_str ())) != hj["pid_start"])
+	    {
+	      hst = "interrupted";
+	    }
+	  char hn[256] = "";
+	  gethostname (hn, sizeof (hn) - 1);
+	  Json::Value o;
+	  o["host"] = hn;
+	  o["uuid"] = lu;
+	  o["task"] = hj["task"].empty () ? string ("ha_add_nodes") : hj["task"];
+	  o["status"] = w == "starting" ? string ("starting") : hst;
+	  response["lock_owner"] = o;
+	}
+      response["error"] = "busy";
       return give_up ("busy: " + why);
     }
   if (lr < 0)
@@ -3639,6 +3749,16 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   /* the job keeps the HA lock until it is rolled back (changes not undone, or the HA group stopped) */
   response["lock_held"] = job["lock_held"] == "yes" || status == "rollback_blocked" || status == "interrupted";
   response["group_down"] = job["group_down"] == "yes";
+  if (!job["lock_owner_uuid"].empty ())
+    {
+      /* busy: the job that holds the HA group lock (open it to roll it back) */
+      Json::Value o;
+      o["host"] = job["lock_owner_host"];
+      o["uuid"] = job["lock_owner_uuid"];
+      o["task"] = job["lock_owner_task"];
+      o["status"] = job["lock_owner_status"];
+      response["lock_owner"] = o;
+    }
   /* the automatic rollback: asked for (yes|no), and what it did (rolled_back, rollback_failed, rollback_blocked, or
      not_run with the reason) */
   response["auto_rollback"] = job["auto_rollback"];

@@ -838,6 +838,50 @@ node_clear() {
 }
 
 node_remove() { local p; for p in "$@"; do rm -rf "$p"; done; }
+
+# ---- the HA group lock: one line "<host> <uuid> <task> <epoch>" in $CUBRID/tmp/ha_add_nodes/group_lock on every node
+# of a job (its own host too), written and read under flock. A job of any manager of the group takes it on all its
+# nodes at S1; the node itself does not judge the holder (the job asks the holder's host for its job state)
+glock_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes/group_lock"; }
+# glock <take|check|free|force> <host> <uuid> <task> [<old uuid>]: GLOCK_OK, GLOCK_FREE, GLOCK_HELD <line>
+node_glock() {
+  local op=$1 h=$2 u=$3 t=$4 old=${5:-} f cur fd
+  f=$(glock_file)
+  mkdir -p "${f%/*}" || return 1
+  exec {fd}>>"$f" || return 1
+  flock -x "$fd"
+  cur=$(head -1 "$f" 2>/dev/null)
+  case $op in
+    take|check)
+      if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        [ "$op" = take ] && printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f"
+        echo GLOCK_OK
+      else echo "GLOCK_HELD $cur"
+      fi ;;
+    free)
+      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then : > "$f"; echo GLOCK_FREE; elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
+    force)   # a stale lock of <old uuid> (its job ended; the user confirmed): taken over only if it is still that one
+      if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$old" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f"; echo GLOCK_OK
+      else echo "GLOCK_HELD $cur"
+      fi ;;
+  esac
+  exec {fd}>&-
+  return 0
+}
+# job_state <uuid>: the state of a job of this host's manager, for another job that found its group lock:
+# STATUS= ACTION= ERROR= TASK= ALIVE=yes|no HELD=yes|no (HELD: it keeps the lock until it is rolled back)
+node_job_state() {
+  local d="$CUBRID/tmp/ha_add_nodes/$1" st act err task pid ps lh alive=no held=no
+  if [ ! -f "$d/job" ]; then printf 'STATUS=missing\nALIVE=no\nHELD=no\n'; return 0; fi
+  st=$(sed -n 's/^status=//p' "$d/job"); act=$(sed -n 's/^action=//p' "$d/job"); err=$(sed -n 's/^error=//p' "$d/job")
+  task=$(sed -n 's/^task=//p' "$d/job"); pid=$(sed -n 's/^pid=//p' "$d/job"); ps=$(sed -n 's/^pid_start=//p' "$d/job")
+  lh=$(sed -n 's/^lock_held=//p' "$d/job")
+  [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && alive=yes
+  [ "$st" = running ] && [ $alive = no ] && st=interrupted
+  if [ $alive = yes ] || [ "$lh" = yes ] || [ "$st" = rollback_blocked ] || { [ "$st" = interrupted ] && [ "$act" != plan ] && [ "$act" != cleanup ]; }; then held=yes; fi
+  printf 'STATUS=%s\nACTION=%s\nERROR=%s\nTASK=%s\nALIVE=%s\nHELD=%s\n' "${st:-unknown}" "$act" "$err" "$task" "$alive" "$held"
+}
 # apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
 # node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
 # folder: "ROW <path>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>"
@@ -981,6 +1025,10 @@ allowed() {
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
     remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p"; } || return 1; done ;;
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
+    glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
+      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^ha_(add_nodes|apply_config)$ ]] || return 1
+      [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
+    job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
     clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && is_d_path "$2" ;;
     move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1"; } ;;
     rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1"; } ;;
@@ -1039,6 +1087,8 @@ node_dispatch() {
     clear) node_clear "$@" ;;
     remove) node_remove "$@" ;;
     apply_rows) node_apply_rows "$@" ;;
+    glock) node_glock "$@" ;;
+    job_state) node_job_state "$@" ;;
     rmdir_empty) rmdir "$1" 2>/dev/null; true ;;
     mkdir) mkdir -p "$@" ;;
     restore) node_restore "$@" ;;
