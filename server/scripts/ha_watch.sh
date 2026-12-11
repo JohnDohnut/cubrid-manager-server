@@ -25,19 +25,30 @@ exec 4<&- 2>/dev/null
 # mark_interrupted <script arguments>: the script ended without its last state (killed): the job file says so, with
 # the error and what to do, instead of status=running (the lock stays held until the job is rolled back)
 mark_interrupted() {
-  local a prev="" jd="" f st step
+  local a prev="" jd="" f st step name at
   for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
   f="$jd/job"
   [ -n "$jd" ] && [ -f "$f" ] || return 0
   st=$(sed -n 's/^status=//p' "$f" | head -1)
   [ "$st" = running ] || return 0
+  # where it stopped: the step in the job file, else the step marked running in the step table
   step=$(sed -n 's/^step_no=//p' "$f" | head -1)
-  awk -v now="$(date +%s)" -v step="${step:-?}" '
+  name=$(sed -n 's/^step_name=//p' "$f" | head -1)
+  if [ -z "$step" ] && [ -s "$jd/steps" ]; then
+    name=$(awk -F'\t' '$6 == "running" { n = $1; s = $2; if ($4 != "") s = s " " $4; if ($5 != "") s = s " " $5 }
+      END { if (n != "") print n "\t" s }' "$jd/steps")
+    step=${name%%$'\t'*}; name=${name#*$'\t'}
+  fi
+  at=${step:+step $step${name:+ ($name)}}
+  if [ "$(sed -n 's/^phase=//p' "$f" | head -1)" = rollback ]; then at="during the rollback${at:+, $at}"
+  elif [ -n "$at" ]; then at="during $at"
+  else at="before its first step"; fi
+  awk -v now="$(date +%s)" -v at="$at" '
     /^(status|phase|error|message|error_action|ended_at|detail)=/ { next }
     { print }
     END {
       print "status=interrupted"; print "phase=done"; print "error=interrupted"; print "ended_at=" now; print "detail="
-      print "message=the job stopped without finishing (killed) during step " step "; what it changed so far stays until it is rolled back"
+      print "message=the job stopped without finishing (killed) " at "; what it changed so far stays until it is rolled back"
       print "error_action=Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node"
     }' "$f" > "$f.tmp.watch" && mv -f "$f.tmp.watch" "$f"
   echo "ha_watch.sh: the script ended without its last state: job marked interrupted" >> "$jd/log"

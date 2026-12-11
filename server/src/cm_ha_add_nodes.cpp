@@ -1358,6 +1358,31 @@ namespace
   }
 
   /* what the user can do about an error, one line */
+  /* where a killed job stopped, for its message: the step in the job file (step_no, step_name), else the step marked
+   * running in the step table; a rollback says so */
+  string interrupted_at (const string &dir, std::map<string, string> &job)
+  {
+    string no = job["step_no"], name = job["step_name"];
+    if (no.empty ())
+      {
+	for (const string &l : split (state_of (dir, "steps"), '\n'))
+	  {
+	    vector<string> f = split (l, '\t');
+	    if (f.size () >= 6 && f[5] == "running")
+	      {
+		no = f[0];
+		name = f[1] + (f[3].empty () ? "" : " " + f[3]) + (f[4].empty () ? "" : " " + f[4]);
+	      }
+	  }
+      }
+    string step = no.empty () ? "" : "step " + no + (name.empty () ? "" : " (" + name + ")");
+    if (job["phase"] == "rollback")
+      {
+	return "during the rollback" + (step.empty () ? "" : ", " + step);
+      }
+    return step.empty () ? "before its first step" : "during " + step;
+  }
+
   string action_of (const string &code)
   {
     static const char *table[][2] =
@@ -1383,6 +1408,8 @@ namespace
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
       { "ssh_failed", "See the message and the node's sshd log." },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
+      { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment." },
+      { "stale_group_lock", "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over." },
       { "interrupted", "Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node." },
     };
     for (auto &row : table)
@@ -3495,6 +3522,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  response["lock_owner"] = o;
 	}
       response["error"] = "busy";
+      response["error_action"] = action_of ("busy");
       return give_up ("busy: " + why);
     }
   if (lr < 0)
@@ -3694,10 +3722,11 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
     {
       status = "interrupted";	/* the script is gone without finishing: `rollback` can undo what it did */
       /* the watcher marks the job file; when it is gone too (killed, a reboot), this does */
+      string at = interrupted_at (dir, job);	/* before phase is set to done */
       job["status"] = status;
       job["phase"] = "done";
       job["error"] = "interrupted";
-      job["message"] = "the job stopped without finishing (killed) during step " + job["step_no"]
+      job["message"] = "the job stopped without finishing (killed) " + at
 	+ "; what it changed so far stays until it is rolled back";
       job["error_action"] = action_of ("interrupted");
       job["ended_at"] = std::to_string ((long) time (NULL));

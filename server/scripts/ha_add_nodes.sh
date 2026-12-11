@@ -199,7 +199,13 @@ steps_write() {
   [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/steps"
 }
 step_add() { S_STAGE+=("$1"); S_ID+=("$2"); S_TITLE+=("$3"); S_NODE+=("$4"); S_DB+=("$5"); S_STATE+=(pending); S_DETAIL+=(""); }
-step_set() { S_STATE[$1]=$2; [ $# -ge 3 ] && S_DETAIL[$1]=$3; steps_write; }
+# a step that starts: its number and name go to the job file too (a job killed in it says where it stopped)
+step_set() {
+  S_STATE[$1]=$2; [ $# -ge 3 ] && S_DETAIL[$1]=$3; steps_write
+  if [ "$2" = running ]; then
+    JOB[step_no]=$(($1 + 1)) JOB[step_name]="${S_ID[$1]}${S_NODE[$1]:+ ${S_NODE[$1]}}${S_DB[$1]:+ ${S_DB[$1]}}"; job_write
+  fi
+}
 
 # ------------------------------------------------ lock: content-based, flock only while the file is changed
 
@@ -1326,6 +1332,8 @@ action_for() {
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
+    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment" ;;
+    stale_group_lock) echo "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over" ;;
     undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
     *) echo "See the message" ;;
   esac
@@ -2924,6 +2932,8 @@ rollback_all() {
       if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$h: not tried (${dead[$h]})"; fi
       continue
     fi
+    # the undo in hand, for a rollback that is killed (the job file says what it was undoing)
+    JOB[step_no]=$step JOB[step_name]="undo of $kind on $h"; job_write
     if [ -z "${checked[$h]:-}" ] && [[ " ${lost_before} " == *" $h "* ]]; then
       checked[$h]=1
       if node_quiet "$h"; then
@@ -3412,11 +3422,12 @@ if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then JOB[auto_rollback]=$([ "$AU
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then
   S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
   steps_write
+  JOB[step_no]=1 JOB[step_name]=precheck
 fi
 job_write
 log "$PROG $ACTION (job $UUID)"
 if ! lock_edit lock_take_fn; then
-  JOB[error]=busy; JOB[message]="another job holds the lock (roll back a stopped job first): $LOCKED"; job_write
+  JOB[error]=busy; JOB[message]="another job holds the lock (roll back a stopped job first): $LOCKED"; JOB[error_action]=$(action_for busy); job_write
   JOB[status]=fail; JOB[phase]=done; job_write
   exit 1
 fi
@@ -3465,7 +3476,7 @@ if [ "$ACTION" = rollback ]; then
   # the group lock: this job's own lines pass; another job's on a node of this one refuses the rollback (a line of a
   # job that ended is taken over: the rollback is what lets a stopped job's work go)
   CLEAR_STALE=1
-  if ! group_lock take; then GL_SKIP_FREE=1; JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail; fi
+  if ! group_lock take; then GL_SKIP_FREE=1; JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; fi
   if [ ${#ABANDON[@]} -gt 0 ]; then
     JOB[abandoned_nodes]="${ABANDON[*]}"
     # lost-node checks of an abandoned node are dropped (nothing can be asked there)
@@ -3623,7 +3634,6 @@ for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
   if [ "$CANCEL" = 1 ]; then FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   step_set "$i" running
-  JOB[step_no]=$((i + 1)); job_write
   log "step $((i + 1))/${#S_ID[@]} ${S_ID[$i]}${S_NODE[$i]:+ [${S_NODE[$i]}]}${S_DB[$i]:+ [${S_DB[$i]}]}"
   FAIL_CODE="" FAIL_MSG=""
   if master_guard "$i" && run_step "$i"; then
