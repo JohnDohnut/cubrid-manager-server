@@ -3935,6 +3935,12 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	}
     }
   response["stale_records"] = stale;
+  /* force_unlock: the state the job had before its lock was removed, and when */
+  if (!job["force_unlocked_from"].empty ())
+    {
+      response["force_unlocked_from"] = job["force_unlocked_from"];
+      response["force_unlocked_at"] = atoi (job["force_unlocked_at"].c_str ());
+    }
   response["rollback_result"] = job["rollback_result"];
   response["rollback_warnings"] = job["rollback_warnings"];
   /* what the job has changed so far, in order (nothing is undone by itself) */
