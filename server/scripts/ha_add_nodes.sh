@@ -3310,13 +3310,36 @@ hold_lock() {
   JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}. $u"
 }
 
+# ap_copies_note: for an apply rollback that failed, where each node of the job keeps the copies of its last applied
+# setting files ($CUBRID/var/ha_apply_config/, written only when an apply or node adding job finished there), or
+# that it has none (then the values from before the change are only in the editor's history or a backup)
+ap_copies_note() {
+  local h c f have none="" unk="" out=""
+  for h in "$L" "${EX_HOST[@]}"; do
+    is_abandoned "$h" && continue
+    c=$CUBRID; [ "${NODE_LOCAL[$h]:-0}" = 1 ] || c=${N_CUBRID[$h]:-}
+    [ -n "$c" ] || { discover_cubrid "$h" && c=${N_CUBRID[$h]:-}; }
+    if [ -z "$c" ] || ! on_node "$h" 30 0 exists "$c/var/ha_apply_config/cubrid_ha.conf" "$c/var/ha_apply_config/cubrid.conf" "$c/var/ha_apply_config/cubrid_hosts.conf"; then
+      unk+="${unk:+, }$h"; continue
+    fi
+    have=$(printf '%s\n' "$OUT" | sed -n 's|^EXISTS .*/||p' | tr '\n' ' ')
+    if [ -n "$have" ]; then out+="${out:+; }$h: $c/var/ha_apply_config/ (${have% })"; else none+="${none:+, }$h"; fi
+  done
+  local parts=()
+  [ -n "$out" ] && parts+=("Compare the setting files with the copies of the last applied settings ($out) and put the values back")
+  [ -n "$none" ] && parts+=("No copy of earlier applied settings on $none (no settings apply or node adding job has finished there): the values from before the change are only in the editor's history or a backup of the files")
+  [ -n "$unk" ] && parts+=("Whether $unk keeps copies (\$CUBRID/var/ha_apply_config/) could not be checked; without one, the values from before the change are only in the editor's history or a backup")
+  join_by '|' "${parts[@]}" | sed 's/|/. /g'
+  return 0
+}
+
 # rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
 rb_incomplete() {
   JOB[error]=rollback_incomplete
   JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200)
   JOB[rollback_failed_output]=$RB_FAIL_OUT
   if [ -n "$RB_FAILS" ] && [ "$MODE" = apply ]; then
-    JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now (this task does not change them back): the cause may be the changed settings. Compare them with the copies of the last applied settings in \$CUBRID/var/ha_apply_config/ on $RB_FAIL_NODE, put the values back, then roll this job back again"
+    JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now (this task does not change them back): the cause may be the changed settings. $(ap_copies_note). Then roll this job back again"
   elif [ -n "$RB_FAILS" ]; then
     JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}): fix the cause on that node (cubrid heartbeat status, the logs in \$CUBRID/log), then roll this job back again; what was undone is skipped and the rest (unrestored) is tried again"
   elif [ -n "$RB_HA_NODES" ]; then
@@ -3683,7 +3706,7 @@ JOB[undone]=partly
 [ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
 if [ $rb = 2 ]; then JOB[auto_rollback_result]=rollback_blocked; finish rollback_blocked; fi
 JOB[auto_rollback_result]=rollback_failed
-[ "$MODE" = apply ] && [ -n "$RB_FAILS" ] && JOB[error_action]="Undoing failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now: the cause may be the changed settings. Compare them with the copies of the last applied settings in \$CUBRID/var/ha_apply_config/ on $RB_FAIL_NODE, put the values back, then roll this job back again"
+[ "$MODE" = apply ] && [ -n "$RB_FAILS" ] && JOB[error_action]="Undoing failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now: the cause may be the changed settings. $(ap_copies_note). Then roll this job back again"
 JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
 finish rollback_failed
 }
