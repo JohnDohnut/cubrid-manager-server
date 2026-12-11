@@ -3460,7 +3460,9 @@ rb_orig_held() {
 # leaves the job as it was: its file comes back with the reason added, its lock stays held (blocked) if it held it,
 # its group lock lines stay
 rb_not_started() {
-  local code=${JOB[error]:-$1} msg=${JOB[message]:-} act ok=0 kvl
+  local code=${JOB[error]:-$1} msg=${JOB[message]:-} act ok=0 kvl k
+  # the job that held the group lock and refused this rollback (busy): kept apart from the job's own lock_owner_*
+  local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [task]=${JOB[lock_owner_task]:-} [status]=${JOB[lock_owner_status]:-})
   act=$(action_for "$code")
   [ -n "${JOB[error_action]:-}" ] && act=${JOB[error_action]}
   if rb_orig_held; then lock_edit lock_block_fn; ok=1; else lock_edit lock_free_fn; fi
@@ -3470,7 +3472,8 @@ rb_not_started() {
   while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_rollback"
   # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
   [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
-  JOB[rollback_not_started]=$code
+  JOB[rollback_not_started]=$code JOB[rollback_not_started_message]=$msg
+  for k in host uuid task status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
   JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
   JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
   job_write

@@ -3046,6 +3046,7 @@ ha_jobs (Json::Value &response)
       j["error"] = job["error"];
       j["message"] = job["message"];
       j["group_down"] = job["group_down"] == "yes";
+      j["rollback_not_started"] = job["rollback_not_started"];	/* empty unless its last rollback did not start */
       j["started_at"] = atoi (job["started_at"].c_str ());
       j["ended_at"] = atoi (job["ended_at"].c_str ());
       list.append (j);
@@ -4031,6 +4032,17 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   if (!job["rollback_not_started"].empty ())
     {
       response["rollback_not_started"] = job["rollback_not_started"];	/* the job is as it was: why the rollback did not start */
+      response["rollback_not_started_message"] = job["rollback_not_started_message"];
+      if (!job["rollback_lock_owner_uuid"].empty ())
+	{
+	  /* busy: the job that held the HA group lock and refused the rollback (lock_owner stays the job's own) */
+	  Json::Value o;
+	  o["host"] = job["rollback_lock_owner_host"];
+	  o["uuid"] = job["rollback_lock_owner_uuid"];
+	  o["task"] = job["rollback_lock_owner_task"];
+	  o["status"] = job["rollback_lock_owner_status"];
+	  response["rollback_lock_owner"] = o;
+	}
     }
   if (!job["force_unlocked_from"].empty ())
     {
