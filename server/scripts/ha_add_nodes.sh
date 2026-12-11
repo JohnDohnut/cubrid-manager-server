@@ -653,6 +653,8 @@ st_precheck() {
       WARN+=("$db has automatic backup or volume adding set in the manager; avoid running them while this job runs")
     fi
   done
+  # how HA runs here before the job (the rollback's HA check); a single server has none
+  [ "$ACTION" = run ] && [ "$LOCAL_STATE" != single ] && ha_before_note "$L"
   [ "$MODE" = apply ] && { CASE_NO=0; return 0; }
   # HA replicates only tables with a primary key. The manager checks with the database logins of the screen
   # (pk_check in the job folder: "db<TAB>ok|partial|failed<TAB>tables or message"); this script gets no password.
@@ -1046,7 +1048,8 @@ stale_copies() {
     if [[ $OUT == *UNKNOWN* ]]; then
       fail precheck_failed "$h: cannot read the applied positions of $db: $(printf '%s\n' "$OUT" | grep -m1 '^UNKNOWN' | cut -c9-300)"; return 1
     fi
-    for x in $(printf '%s\n' "$OUT" | sed -n 's/^ROW //p'); do rows+=("$db $x"); done
+    # "ROW <folder> <path the row keeps>": the SQL names the row's own path (the real one when a link was resolved)
+    for x in $(printf '%s\n' "$OUT" | awk '$1 == "ROW" { print ($3 != "" ? $3 : $2) }'); do rows+=("$db $x"); done
   done
   [ -z "$found" ] && [ ${#rows[@]} -eq 0 ] && return 0
   # what to do, with the node's values: the row first (csql --sysadm as dba, on the master: a standby refuses
@@ -1184,11 +1187,13 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     done
     N_COPYBASE[$h]=$(kv "$info" HA_COPY_LOG_BASE); N_COPYBASE[$h]=${N_COPYBASE[$h]:-${N_CUBDB[$h]}}
     stale_copies "$h" || return 1
+    [ "$ACTION" = run ] && ha_before_note "$h"
   else
     # a new node must not be in an HA setup (another group would lose this node)
     local ham hnl hrl hb ham_on ni=${NODE_INFO[$h]}
     ham=$(kv "$ni" HA_MODE); hnl=$(kv "$ni" HA_NODE_LIST); hrl=$(kv "$ni" HA_REPLICA_LIST); hb=$(kv "$ni" HEARTBEAT)
     case $ham in on|yes|replica|ON|YES|REPLICA) ham_on=1 ;; *) ham_on=0 ;; esac
+    [ "$hb" = unknown ] && { fail precheck_failed "$h: cubrid heartbeat status did not answer in 30 s: whether HA runs there is unknown"; return 1; }
     if [ "$ham_on" = 1 ] || [ -n "$hnl" ] || [ -n "$hrl" ] || [ "$hb" = yes ]; then
       fail new_node_in_ha "$h: already set up for HA (ha_mode=${ham:-off}, ha_node_list=${hnl:-none}, ha_replica_list=${hrl:-none}, heartbeat running: $hb); a new node has to be a server without HA settings"
       return 1
@@ -1827,9 +1832,14 @@ fr_wait_master() {
   shift 3
   WA_WATCH=("$@") WA_WATCH_ALL=("$@")
   wait_active "$mh" "$idle" "${dbs[@]}"; rc=$?
+  # active: the nodes started with it are looked at once more (it can be demoted right after; until the other
+  # existing nodes start, the nodes started with it are the only other candidates). This narrows the gap, it does
+  # not close it: a demotion after this look is an ordinary failover
+  local when="while $mh (the old master) was not active"
+  if [ $rc = 0 ] && [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rc=2; when="right after $mh (the old master) was seen active"; }; fi
   WA_WATCH=()
   [ $rc = 0 ] || [ $rc = 130 ] && return $rc
-  if [ $rc = 2 ]; then set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 while $mh (the old master) was not active"; set -- "${WA_WATCH_ALL[@]}"
+  if [ $rc = 2 ]; then set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 $when"; set -- "${WA_WATCH_ALL[@]}"
   else note="$mh (the old master) did not become active: $OUT"
   fi
   for c in "$@"; do
@@ -1903,6 +1913,10 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
   fi
 }
 
+# hb_no_answer: the last hb_status gave no answer: the call did not come back (time limit, connection, ssh) or the
+# node's heartbeat status timed out. Any other answer (with or without HA-Node Info) is an answer
+hb_no_answer() { [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ] || [[ $OUT == *HB_STATUS_TIMEOUT* ]] || { [ "$RC" != 0 ] && [[ $OUT != *"HA-Node Info"* && $OUT != *HB_NO_MASTER* && $OUT != *"not configured for HA"* ]]; }; }
+
 # ha_live <host>: HA really runs there. Its node state is known (a cub_master left after heartbeat stop still prints
 # "HA-Node Info (current <host>, state unknown)" without processes), every database of the job has its server
 # registered under heartbeat, with a copylogdb from each other node of the node list (replicas are no source).
@@ -1911,8 +1925,10 @@ ha_live() {
   local h=$1 st db x missing=""
   HA_LIVE_NOTE="" HA_LIVE_UNKNOWN=0
   on_node "$h" 60 0 hb_status
-  # no answer (time limit, lost connection): unknown, not "stopped"
-  if [ "$RC" != 0 ] && [[ $OUT != *"HA-Node Info"* ]]; then HA_LIVE_UNKNOWN=1; HA_LIVE_NOTE="status unknown: no answer from heartbeat status"; return 1; fi
+  # no answer (time limit, lost connection, ssh failure, the status itself timed out): unknown, not "stopped"
+  if hb_no_answer; then HA_LIVE_UNKNOWN=1; HA_LIVE_NOTE="status unknown: no answer from heartbeat status"; return 1; fi
+  # no cub_master there (a node the job or the rollback stopped): HA surely does not run
+  if [[ $OUT == *HB_NO_MASTER* ]]; then HA_LIVE_NOTE="cub_master does not run"; return 1; fi
   st=$(printf '%s\n' "$OUT" | sed -n 's/.*HA-Node Info (current [^,]*, state \([a-z_-]*\)).*/\1/p' | head -1)
   if [ -z "$st" ] || [ "$st" = unknown ]; then HA_LIVE_NOTE="node state ${st:-none}"; return 1; fi
   for db in "${D[@]}"; do
@@ -1939,14 +1955,47 @@ ha_state() {
   return 2
 }
 
-# rb_check_ha: after a rollback, the nodes that ran HA before run it again (up to 60 s each to register); RB_NOTE
+# ha_before_note <host>: how HA ran on an existing node when the job checked it (ha_before in the job folder:
+# "host<TAB>ok|partial|unknown<TAB>note"). The rollback asks only the nodes where it fully ran to run it again
+ha_before_note() {
+  local st=ok
+  ha_live "$1" || { st=partial; [ "$HA_LIVE_UNKNOWN" = 1 ] && st=unknown; }
+  printf '%s\t%s\t%s\n' "$1" "$st" "$(one_line "$HA_LIVE_NOTE")" >> "$JOB_DIR/ha_before"
+  [ "$st" = ok ] || log "$1: HA does not fully run before the job ($HA_LIVE_NOTE)"
+}
+ha_before_of() { awk -F'\t' -v h="$1" '$1 == h { s = $2; n = $3 } END { if (s != "") print s "\t" n }' "$JOB_DIR/ha_before" 2>/dev/null; }
+# rb_touched <host>: the job stopped or restarted HA processes of that node (an undo line that starts them again:
+# ha_stop, node_up, master_start there, or the group start after a full restart stopped the group). repl stop of a
+# new node's copy, reload and file undos stop no HA process of the node
+rb_touched() {
+  [ -n "${JOB[full_down_at]:-}" ] && return 0
+  awk -F'\t' -v h="$1" '$1 == "U" && $4 == h && ($5 == "ha_stop" || $5 == "node_up" || $5 == "master_start") { f = 1 } END { exit !f }' "$UNDO"
+}
+
+# rb_check_ha: after a rollback, the nodes that ran HA before run it again (up to 60 s each to register); RB_NOTE.
+# A node where HA did not fully run when the job checked it is not asked (RB_HA_WARN says so). A node where it ran,
+# that the job never stopped or restarted, and where it does not run now: RB_HA_WARN, not a failure (every undo is
+# done, nothing of the job is left there; holding the HA lock would not bring it back, and a new job refuses a
+# node that is not active or standby anyway). A node the job stopped or restarted: rollback_incomplete as before
+RB_HA_WARN=""
 rb_check_ha() {
-  local h i bad=""
+  local h i bad="" bf live
+  RB_HA_WARN="" RB_HA_WARN_NODES=""
   [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
   for h in "${EX_HOST[@]}" $( [ "${JOB[case]:-0}" = 1 ] || [ "${JOB[case]:-0}" = 2 ] || echo "$L"); do
     is_abandoned "$h" && continue
-    for i in $(seq 1 12); do ha_live "$h" && break; sleep 5; done
-    if ! ha_live "$h"; then
+    bf=$(ha_before_of "$h")
+    if [ -n "$bf" ] && [ "${bf%%$'\t'*}" != ok ]; then
+      RB_HA_WARN+="${RB_HA_WARN:+; }$h: not checked, HA did not fully run there when the job started (${bf#*$'\t'})"
+      continue
+    fi
+    live=1
+    for i in $(seq 1 13); do ha_live "$h" && { live=0; break; }; [ "$i" = 13 ] || sleep 5; done
+    [ $live = 0 ] && continue
+    if [ -n "$bf" ] && ! rb_touched "$h"; then
+      RB_HA_WARN+="${RB_HA_WARN:+; }$h: HA does not run now ($HA_LIVE_NOTE); it ran when the job started and the job did not stop or restart it there"
+      RB_HA_WARN_NODES+="${RB_HA_WARN_NODES:+ }$h"
+    else
       bad+="${bad:+; }$h: HA does not run after the rollback ($HA_LIVE_NOTE)"
       RB_HA_NODES+="${RB_HA_NODES:+ }$h"
       [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$h RB_FAIL_CMD="cubrid heartbeat status" RB_FAIL_OUT=$HA_LIVE_NOTE; }
@@ -1970,7 +2019,7 @@ group_start() {
   for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
   if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (start it by hand from the node that has the newest data)"; return 1; fi
   # skipped only when the status surely shows no HA there; no answer stops it anyway (down is idempotent)
-  ha_surely_off() { on_node "$1" 60 0 hb_status; [ "$RC" = 0 ] && [[ $OUT != *"HA-Node Info"* ]]; }
+  ha_surely_off() { on_node "$1" 60 0 hb_status; ! hb_no_answer && { [[ $OUT == *HB_NO_MASTER* ]] || [[ $OUT != *"HA-Node Info"* ]]; }; }
   mh=${specs[0]%%/*}
   # the job failed before the first node stopped: the running group never read the edited files, nothing to restart
   if [ -z "${JOB[full_down_at]:-}" ]; then log "rollback: the full restart had not stopped any node: the HA group is left as it is"; return 0; fi
@@ -3234,7 +3283,9 @@ hold_lock() {
   else
     a="This job keeps the HA lock until it is rolled back (action rollback): $1"
   fi
-  JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}"
+  # the way out when the rollback cannot finish although HA was brought back by hand
+  local u="If the rollback cannot finish after HA was checked and brought back by hand on every node: action force_unlock with confirm yes (nothing is undone by it); without the manager, on $L set status=force_unlocked and lock_held=no in \$CUBRID/tmp/ha_add_nodes/$UUID/job and empty \$CUBRID/tmp/ha_add_nodes/lock, then remove the line of job $UUID from \$CUBRID/tmp/ha_add_nodes/group_lock on every node of the job"
+  JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}. $u"
 }
 
 # rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
@@ -3253,6 +3304,20 @@ rb_incomplete() {
   fi
 }
 
+# rb_result: after every undo was done and the HA check passed: rolled_back, or rolled_back_with_warnings with
+# rollback_warnings (HA not checked or not running on a node the job did not stop); RB_ACTION what to do
+rb_result() {
+  local a=""
+  JOB[rollback_result]=rolled_back JOB[rollback_warnings]=""
+  if [ -n "$RB_HA_WARN" ]; then
+    JOB[rollback_result]=rolled_back_with_warnings JOB[rollback_warnings]=$RB_HA_WARN
+    log "rolled back with warnings: $RB_HA_WARN"
+    [ -n "$RB_HA_WARN_NODES" ] && a="Every change was undone. HA does not run on $RB_HA_WARN_NODES, which this job did not stop or restart: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start"
+  fi
+  RB_ACTION=$a
+  return 0
+}
+
 finish() {   # finish <status>
   # a job that stopped without undoing what it changed (or with the group stopped) keeps the lock
   case $1 in fail|cancelled)
@@ -3268,15 +3333,20 @@ finish() {   # finish <status>
     JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200)
     JOB[error_action]="A command may still run on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then"
   fi
-  JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
-  job_write
-  # rollback_blocked keeps the lock (a command may still run on a node) until this job is rolled back
+  # a rollback without abandoned nodes: what was left there, and what to do before such a machine starts again
+  if [ ${#ABANDON[@]} -gt 0 ]; then
+    JOB[error_action]="${JOB[error_action]:+${JOB[error_action]}. }What this job changed on ${ABANDON[*]} was not undone (listed in abandoned). If such a machine comes back, cubrid service start there starts HA with the job's settings (heartbeat in service= of [service] in cubrid.conf): before it starts again, remove heartbeat from service= there (or run cubrid heartbeat stop there at once), then put back the listed files by hand"
+  fi
+  # the locks first, the final state last: a status call that sees the job ended ends its ssh connections, and the
+  # group lock lines on the other nodes would stay
   if [ "$1" = rollback_blocked ] || [ "${JOB[lock_held]:-}" = yes ]; then lock_edit lock_block_fn
   else
-    lock_edit lock_free_fn
     # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
     { [ ${#GL_TAKEN[@]} -gt 0 ] || [ "$ACTION" = rollback ]; } && [ "${GL_SKIP_FREE:-0}" = 0 ] && group_lock_free
+    lock_edit lock_free_fn
   fi
+  JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
+  job_write
   close_masters
   log "job ends: $1"
   exit 0
@@ -3366,7 +3436,7 @@ if [ "$ACTION" = rollback ]; then
   [ -n "${JOB[abandoned_actions]:-}" ] && JOB[message]="rolled back without ${ABANDON[*]}: what was left there is listed in abandoned"
   # the name files are back as the running cub_masters read them
   if [ $rb = 0 ]; then
-    rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; finish rolled_back; }
+    rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; rb_result; [ -n "$RB_ACTION" ] && JOB[error_action]=$RB_ACTION; finish rolled_back; }
     rb_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
   fi
   JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
@@ -3581,8 +3651,9 @@ if [ $rb = 0 ]; then
   fi
   rm -f "$JOB_DIR/restart_pending"
   JOB[auto_rollback_result]=rolled_back
-  JOB[error_action]="Everything this job changed was undone automatically. $(action_for "$FAIL_CODE")"
-  [ "$FAIL_CODE" = cancelled ] && JOB[error_action]="Cancelled: everything this job changed was undone automatically"
+  rb_result
+  JOB[error_action]="Everything this job changed was undone automatically. $(action_for "$FAIL_CODE")${RB_ACTION:+. $RB_ACTION}"
+  [ "$FAIL_CODE" = cancelled ] && JOB[error_action]="Cancelled: everything this job changed was undone automatically${RB_ACTION:+. $RB_ACTION}"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi

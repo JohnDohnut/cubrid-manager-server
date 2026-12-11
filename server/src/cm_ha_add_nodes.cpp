@@ -1363,6 +1363,7 @@ namespace
     static const char *table[][2] =
     {
       { "local_ssh_missing", "Install the OpenSSH client (openssh-clients) on this server." },
+      { "abandon_node_alive", "The node is up: give its account and roll back without abandoning it, so that its settings are put back too." },
       { "name_unresolved", "Register the node's name in /etc/hosts or DNS on this server." },
       { "port_refused", "Check that sshd runs on the node and that the port number is right." },
       { "port_timeout", "Check the firewall and the network path to the node." },
@@ -2807,6 +2808,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  */
 static int ha_job (Json::Value &request, Json::Value &response, bool apply);
 static int ha_jobs (Json::Value &response);
+static int ha_force_unlock (Json::Value &request, Json::Value &response);
 
 int
 ext_ha_add_nodes (Json::Value &request, Json::Value &response)
@@ -2814,6 +2816,10 @@ ext_ha_add_nodes (Json::Value &request, Json::Value &response)
   if (req_str (request, "action") == "jobs")
     {
       return ha_jobs (response);
+    }
+  if (req_str (request, "action") == "force_unlock")
+    {
+      return ha_force_unlock (request, response);
     }
   return ha_job (request, response, false);
 }
@@ -2835,7 +2841,98 @@ ext_ha_apply_config (Json::Value &request, Json::Value &response)
     {
       return ha_jobs (response);
     }
+  if (action == "force_unlock")
+    {
+      return ha_force_unlock (request, response);
+    }
   return ha_job (request, response, true);
+}
+
+/* the first line of a lock file, cleared under flock when its second word is uuid; true when it was */
+static bool
+clear_lock_line (const string &path, const string &uuid)
+{
+  int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    {
+      return false;
+    }
+  flock (fd, LOCK_EX);
+  string content, w, u;
+  read_file (path, &content);
+  std::istringstream in (content);
+  in >> w >> u;
+  bool ours = u == uuid;
+  if (ours)
+    {
+      ftruncate (fd, 0);
+    }
+  flock (fd, LOCK_UN);
+  close (fd);
+  return ours;
+}
+
+/*
+ * action=force_unlock (both tasks; uuid, confirm=yes): the way out when a job keeps the HA lock and its rollback
+ * cannot finish, after the user brought HA back by hand. Refused while the job's script runs. This host's lock line
+ * of the job and its HA group lock line here are removed, and the job is marked force_unlocked (it holds nothing any
+ * more; nothing of it is undone). No node is logged in to, so it works with a node down: the job's group lock lines
+ * on the other nodes stay, and the next job of the group finds them, asks this host for the job's state
+ * (force_unlocked, not held) and lists them as stale (stale_locks; confirm clear_stale_locks takes them over).
+ */
+static int
+ha_force_unlock (Json::Value &request, Json::Value &response)
+{
+  string uuid = req_str (request, "uuid");
+  if (!valid_uuid (uuid))
+    {
+      return fail_resp (response, "invalid uuid");
+    }
+  string root = jobs_root (), dir = root + "/" + uuid, data = state_of (dir, "job");
+  if (data.empty ())
+    {
+      response["error"] = "no_such_job";
+      return fail_resp (response, "no such job: " + uuid);
+    }
+  std::map<string, string> job = key_values (data);
+  if (!job["pid_start"].empty () && proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"])
+    {
+      response["error"] = "job_running";
+      return fail_resp (response, "the job is still running: " + uuid + " (cancel it and wait for its end first)");
+    }
+  if (req_str (request, "confirm") != "yes")
+    {
+      response["error"] = "confirm_required";
+      return fail_resp (response, "force_unlock lets other HA jobs start although this job may have left changes: "
+			"check HA on every node by hand first, then give confirm=yes");
+    }
+  bool lock = clear_lock_line (root + "/lock", uuid), glock = clear_lock_line (root + "/group_lock", uuid);
+  string prev = job["status"], out;
+  std::istringstream in (data);
+  string line;
+  while (std::getline (in, line))
+    {
+      string k = line.substr (0, line.find ('='));
+      if (k != "status" && k != "lock_held" && k != "group_down" && k != "phase" && k != "error_action")
+	{
+	  out += line + "\n";
+	}
+    }
+  out += "status=force_unlocked\nphase=done\nlock_held=no\ngroup_down=no\nforce_unlocked_from=" + prev
+    + "\nforce_unlocked_at=" + std::to_string ((long) time (NULL))
+    + "\nerror_action=The HA lock of this job was removed by force_unlock; nothing of the job was undone by it. "
+    "Its HA group lock lines on the other nodes ($CUBRID/tmp/ha_add_nodes/group_lock there) are taken over by the "
+    "next job with confirm clear_stale_locks\n";
+  if (!write_file (dir + "/job", out, 0600))
+    {
+      return fail_resp (response, string ("cannot write the job file: ") + strerror (errno));
+    }
+  response["uuid"] = uuid;
+  response["job_status"] = "force_unlocked";
+  response["previous_status"] = prev;
+  response["lock_removed"] = lock;
+  response["group_lock_removed"] = glock;
+  return build_server_header (response, ERR_NO_ERROR, "none");
 }
 
 /*
@@ -3237,6 +3334,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       string saved;
       if (!read_file (dir + "/args", &saved))
 	{
+	  response["error"] = "no_such_job";
 	  return give_up ("no such job: " + uuid);
 	}
       std::map<string, string> job = key_values (state_of (dir, "job"));
@@ -3274,6 +3372,55 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  if (!valid_name (h) || !known)
 	    {
 	      return give_up ("invalid abandon_nodes: " + h + " is not a node of job " + uuid);
+	    }
+	  /* a node that answers on the network is not gone: abandoning it would leave its heartbeat running with the
+	     job's settings while the other nodes drop it from their lists. Its ssh port (the one of the job) and this
+	     manager's port (the nodes are taken to use the same one) are tried once, 3 s each; a refused connection
+	     also means the machine is up. A name that does not resolve here cannot be tried */
+	  string addr = h, sport, answered;
+	  for (const string &a : args)
+	    {
+	      vector<string> f = split (a, ':');
+	      if (f.size () == 4 && f[1] == h)
+		{
+		  sport = f[2];
+		}
+	      else if (f.size () == 3 && f[0] == h)
+		{
+		  sport = f[1];
+		}
+	    }
+	  for (const vector<node_in> *v : { &news, &olds, &all })
+	    {
+	      for (const node_in &n : *v)
+		{
+		  if (n.host == h && !n.ip.empty ())
+		    {
+		      addr = n.ip;
+		    }
+		}
+	    }
+	  for (const string &port : { sport, std::to_string (sco.iCMS_port) })
+	    {
+	      struct addrinfo hints, *ai = NULL;
+	      memset (&hints, 0, sizeof (hints));
+	      hints.ai_socktype = SOCK_STREAM;
+	      if (!valid_port (port) || getaddrinfo (addr.c_str (), port.c_str (), &hints, &ai) != 0 || ai == NULL)
+		{
+		  continue;
+		}
+	      int r = tcp_probe (ai, 3000);
+	      freeaddrinfo (ai);
+	      if (r != 2)
+		{
+		  answered += (answered.empty () ? "" : ", ") + string ("port ") + port
+			      + (r == 0 ? " accepts connections" : " refuses connections");
+		}
+	    }
+	  if (!answered.empty ())
+	    {
+	      return give_up_code ("abandon_node_alive", h + " answers on the network (" + addr + ": " + answered
+				   + "), so it is not gone");
 	    }
 	  args.insert (args.end (), { "--abandon-node", h });
 	  for (vector<node_in> *v : { &news, &olds, &all })
@@ -3538,6 +3685,7 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	  response["phase"] = "start";
 	  return build_server_header (response, ERR_NO_ERROR, "none");
 	}
+      response["error"] = "no_such_job";
       return fail_resp (response, "no such job: " + uuid);
     }
   std::map<string, string> job = key_values (jobdata);
@@ -3563,9 +3711,11 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	  unlink ((dir + "/job.tmp.status").c_str ());
 	}
     }
-  if (status != "running")
+  /* the watcher does this when the script ends, unless it died itself. Not while the script still runs: it writes
+     its end state before its last calls on the nodes (letting go of the locks) */
+  if (status != "running" && (job["pid_start"].empty () || proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"]))
     {
-      end_finished_masters (dir);	/* the watcher does this when the script ends, unless it died itself */
+      end_finished_masters (dir);
     }
   response["uuid"] = uuid;
   response["action"] = job["action"];
@@ -3764,6 +3914,10 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["auto_rollback"] = job["auto_rollback"];
   response["auto_rollback_result"] = job["auto_rollback_result"];
   response["auto_rollback_note"] = job["auto_rollback_note"];
+  /* a rollback that undid everything: rolled_back, or rolled_back_with_warnings (HA not checked on a node where it
+     did not fully run when the job started, or not running on a node the job did not stop or restart) */
+  response["rollback_result"] = job["rollback_result"];
+  response["rollback_warnings"] = job["rollback_warnings"];
   /* what the job has changed so far, in order (nothing is undone by itself) */
   Json::Value changes (Json::arrayValue);
   for (const string &cl : split (state_of (dir, "changes"), '\n'))
@@ -3875,9 +4029,12 @@ ext_ha_add_nodes_cancel (Json::Value &request, Json::Value &response)
     }
   string dir = jobs_root () + "/" + uuid;
   std::map<string, string> job = key_values (state_of (dir, "job"));
+  bool known = !job.empty ();
   pid_t pid = (pid_t) atoi (job["pid"].c_str ());
   if (job["status"] != "running" || pid <= 0 || proc_start (pid) != job["pid_start"])
     {
+      /* no_such_job: no job of that uuid here; job_not_running: it has ended (nothing to cancel) */
+      response["error"] = known ? "job_not_running" : "no_such_job";
       return fail_resp (response, "no such running job: " + uuid);
     }
   if (access ((dir + "/cancel").c_str (), F_OK) != 0)

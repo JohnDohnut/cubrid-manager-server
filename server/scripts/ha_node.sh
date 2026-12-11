@@ -20,7 +20,11 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261210.9
+SCRIPT_VERSION=5.0.0-20261211.1
+# the commands whose output is read here run with English messages: the engine takes its message language from
+# CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
+# lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
+EN=(env CUBRID_MSG_LANG=en_US LANG=C LC_ALL=C)
 HERE_FILE=$(readlink -f "$0")
 HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
 JOB=""
@@ -217,11 +221,11 @@ node_info() {
   if own_proc_running cub_manager; then echo "MANAGER=yes"; else echo "MANAGER=no"; fi
   if own_proc_running cub_gateway; then echo "GATEWAY=yes"; else echo "GATEWAY=no"; fi
   echo "SERVICE=$(conf_get "$CUBRID/conf/cubrid.conf" "[service]" service)"
-  echo "SERVERS=$(cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
+  echo "SERVERS=$("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
   echo "DBTXT=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
   # name:volume:log of every registered database (S2 refuses paths that overlap another database's)
   echo "DBPATHS=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 ":" $2 ":" $4 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
-  if timeout 15 cubrid heartbeat status </dev/null 2>/dev/null | grep -q "HA-Node Info"; then echo "HEARTBEAT=yes"; else echo "HEARTBEAT=no"; fi
+  hb_on; case $? in 0) echo "HEARTBEAT=yes" ;; 2) echo "HEARTBEAT=unknown" ;; *) echo "HEARTBEAT=no" ;; esac
   echo "CUBRID_PORT_ID=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" cubrid_port_id)"
   # the login shell's environment: the CUBRID processes started from that shell run with it (compared between
   # nodes, the manual asks them to be the same); env, not echo, so an unset variable is no error in csh
@@ -324,7 +328,7 @@ node_hosts_write() {
   # a broker keeps its CAS's lookups until `cubrid broker restart` (reset is not enough; a new CAS reads the new file)
   if own_proc_running cub_broker; then echo "BROKER yes"; else echo "BROKER no"; fi
   # a new process reads both now: it has to start, find localhost and (with a peer) the peer
-  out=$(timeout 30 cubrid heartbeat status 2>&1 </dev/null)
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null)
   local why=""
   if [[ $out == *"Could not load"* || $out == *"Invalid IP or Hostname"* ]]; then why="settings: $(one_line "$out" | cut -c1-200)"
   elif cub_master_running && [[ $out == *"master is not running"* ]]; then why="localhost does not reach this server's cub_master"
@@ -334,7 +338,7 @@ node_hosts_write() {
     echo "PRETEST settings_only (ha_mode is not on here)"
     return 0
   elif [ "$peer" != - ]; then
-    out=$(timeout 30 cubrid heartbeat status -h "$peer" 2>&1 </dev/null)
+    out=$(timeout 30 "${EN[@]}" cubrid heartbeat status -h "$peer" 2>&1 </dev/null)
     [[ $out == *"Could not connect"* || $out == *"Could not load"* ]] && why="$peer: $(one_line "$out" | cut -c1-200)"
   fi
   if [ -n "$why" ]; then
@@ -382,7 +386,7 @@ node_archive_info() {
 node_used_bytes() {
   local db out ps pages
   for db in "$@"; do
-    out=$(timeout 60 cubrid spacedb -s --size-unit=PAGE "$db@localhost" 2>/dev/null </dev/null)
+    out=$(timeout 60 "${EN[@]}" cubrid spacedb -s --size-unit=PAGE "$db@localhost" 2>/dev/null </dev/null)
     ps=$(printf '%s\n' "$out" | sed -n 's/.*with pagesize \([0-9.]*\)K.*/\1/p' | head -1)
     pages=$(printf '%s\n' "$out" | awk '$1 == "PERMANENT" && $2 == "PERMANENT" && $3 == "DATA" { print $5; exit }')
     if [[ $ps =~ ^[0-9]+(\.[0-9]+)?$ && $pages =~ ^[0-9]+$ ]]; then
@@ -419,7 +423,7 @@ node_mode() {   # node mode <db>... : "<db> <active|standby|...>"
   for db in "$@"; do
     t0=$SECONDS
     # a server that is busy can keep changemode waiting; the caller asks again
-    out=$(timeout 20 cubrid changemode "$db@localhost" 2>&1 </dev/null)
+    out=$(timeout 20 "${EN[@]}" cubrid changemode "$db@localhost" 2>&1 </dev/null)
     [ $(( SECONDS - t0 )) -ge 5 ] && echo "# changemode $db took $(( SECONDS - t0 )) s"
     case $out in
       *"is active"*) echo "$db active" ;;
@@ -447,7 +451,7 @@ node_detached() {   # node detached <command...>
 node_server_start() { local db rc=0; for db in "$@"; do node_detached cubrid server start "$db" || rc=1; done; return $rc; }
 node_server_ensure() {   # node server_ensure <db>... : start only the ones that do not run (an undo may find them running)
   local db rc=0 up
-  up=" $(cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
   for db in "$@"; do
     if [[ $up == *" $db "* ]]; then echo "already running: $db"; else node_detached cubrid server start "$db" || rc=1; fi
   done
@@ -486,10 +490,20 @@ node_master_start() { node_detached cub_master; sleep 2; cub_master_running; }
 # down [<db>...] : heartbeat stop (when HA runs), the given databases (running without HA) stop, the broker and the
 # gateway stop (when they run), then cub_master (cub_commdb -A). Not cubrid service stop: the manager keeps running
 # on every node (the screen keeps its answers during the restart; it is no part of HA).
+# hb_on: 0 heartbeat runs, 1 it does not, 2 unknown (heartbeat status did not answer in 30 s: not "stopped")
+hb_on() {
+  local out rc
+  cub_master_running || return 1
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>/dev/null); rc=$?
+  [ $rc -eq 124 ] && return 2
+  [[ $out == *"HA-Node Info"* ]]
+}
 node_down() {
-  if cub_master_running && timeout 30 cubrid heartbeat status </dev/null 2>/dev/null | grep -q "HA-Node Info"; then
-    node_detached cubrid heartbeat stop
-  fi
+  local on
+  hb_on; on=$?
+  [ $on = 2 ] && echo "heartbeat status did not answer in 30 s: heartbeat stop is tried anyway"
+  # unknown: the stop is tried (it only fails when nothing runs); what is left is checked at the end
+  [ $on != 1 ] && node_detached cubrid heartbeat stop
   [ $# -gt 0 ] && node_server_stop_ensure "$@"
   own_proc_running cub_broker && node_detached cubrid broker stop
   own_proc_running cub_gateway && node_detached cubrid gateway stop
@@ -555,7 +569,7 @@ node_up_rest() {
 # applyinfo could not read is missing (it exits 0 anyway); a broken copied log can keep it from ending: 40 s limit.
 node_repl_info() {
   local out
-  out=$(timeout 40 cubrid applyinfo -L "$3" -r "$2" -a -v "$1" 2>&1 </dev/null)
+  out=$(timeout 40 "${EN[@]}" cubrid applyinfo -L "$3" -r "$2" -a -v "$1" 2>&1 </dev/null)
   printf '%s\n' "$out" | awk -F' *: *' '
     /\*\*\* Applied Info/ { sec="applied"; next }
     /\*\*\* Copied Active Info/ { sec="copied"; next }
@@ -640,7 +654,7 @@ node_apply_probe() {
     case " $c" in " cub_master "*|*"/cub_master "*) p=${f#/proc/}; break ;; esac
   done
   if [ -n "$p" ]; then echo "MASTER_START=$(stat -c %Y "/proc/$p" 2>/dev/null || echo 0)"; else echo "MASTER_START=0"; fi
-  timeout 30 cubrid heartbeat status </dev/null 2>/dev/null | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority \([0-9]*\), state \([a-z_-]*\)).*/RUN_NODE \1 \2 \3/p'
+  timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>/dev/null | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority \([0-9]*\), state \([a-z_-]*\)).*/RUN_NODE \1 \2 \3/p'
   # 11.4: " HA-Ping Host Info (PING check enabled)" then "   <host>  <result>"; develop: a table with a "hostname" head
   # and rules of = and -; TCP ping hosts: "<host> <port> <result>"
   # RUN_PING: ICMP ping hosts only. The TCP list ("HA TCP Ping Host Info", 11.4 "HA-Ping Host/Port Info (TCP PING
@@ -657,7 +671,7 @@ node_apply_probe() {
     esac
   done
   for db in "$@"; do
-    timeout 30 cubrid paramdump "$db@localhost" </dev/null 2>/dev/null | awk -v db="$db" -F= '
+    timeout 30 "${EN[@]}" cubrid paramdump "$db@localhost" </dev/null 2>/dev/null | awk -v db="$db" -F= '
       /[Ss]erver/ && /aram/ { srv=1 }
       srv && ($1 == "ha_copy_log_timeout" || $1 == "use_user_hosts") { print "RUN_SRV " db " " $1 "=" $2 }'
   done
@@ -680,9 +694,11 @@ node_apply_mark() {
 # hb_restart : heartbeat stop, then heartbeat start (cub_master keeps running): the databases and replication processes
 # of the node start again with the files' values
 node_hb_restart() {
-  if cub_master_running && timeout 30 cubrid heartbeat status </dev/null 2>/dev/null | grep -q "HA-Node Info"; then
-    node_detached cubrid heartbeat stop || return 1
-  fi
+  local on
+  hb_on; on=$?
+  # unknown: no restart on a guess (a start while the old processes still run would fail half way)
+  [ $on = 2 ] && { echo "heartbeat status did not answer in 30 s: the state of heartbeat is unknown"; return 1; }
+  if [ $on = 0 ]; then node_detached cubrid heartbeat stop || return 1; fi
   node_ha_start
 }
 
@@ -692,7 +708,7 @@ node_hb_restart() {
 node_repl_scan() {
   local db=$1 dir=$2 p out
   for (( p = $3; p <= $4; p++ )); do
-    out=$(timeout 30 cubrid applyinfo -L "$dir" -p "$p" "$db" 2>&1 </dev/null)
+    out=$(timeout 30 "${EN[@]}" cubrid applyinfo -L "$dir" -p "$p" "$db" 2>&1 </dev/null)
     if ! printf '%s\n' "$out" | grep -q "^Log page $p "; then echo "SCAN_FAILED $p"; continue; fi
     printf '%s\n' "$out" | sed -n "s/^offset:0*\([0-9][0-9]*\) (.* type:\([0-9]*\)).*/REC $p \1 \2/p"
   done
@@ -702,7 +718,7 @@ node_repl_scan() {
 # undo forms: done when there is nothing left to do (the state may already be the wanted one, e.g. heartbeat stopped)
 node_server_stop_ensure() {   # stop only the ones that run
   local db rc=0 up
-  up=" $(cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
   for db in "$@"; do
     if [[ $up == *" $db "* ]]; then node_server_stop "$db" || rc=1; else echo "not running: $db"; fi
   done
@@ -711,7 +727,7 @@ node_server_stop_ensure() {   # stop only the ones that run
 node_reload_ensure() {   # reload when heartbeat runs; without heartbeat the files are read at the next start
   local out rc
   cub_master_running || { echo "cub_master is not running: nothing to reload"; return 0; }
-  out=$(timeout 30 cubrid heartbeat status </dev/null 2>&1)
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>&1)
   rc=$?
   # no answer is not "no heartbeat": the reload is not skipped then
   [ $rc -eq 124 ] && { echo "heartbeat status did not answer in 30 s"; return 1; }
@@ -788,14 +804,24 @@ node_repl() {   # node repl <start|stop> <node> : success only when the output h
 
 node_server_pids() {   # node server_pids <db>... : "<db> <pid> <pid start time>" (none when it does not run)
   local st db pid
-  st=$(cubrid server status 2>/dev/null </dev/null)
+  st=$("${EN[@]}" cubrid server status 2>/dev/null </dev/null)
   for db in "$@"; do
     pid=$(printf '%s\n' "$st" | sed -n "s/^ *\(HA-\)\{0,1\}Server $db (.*pid \([0-9]*\)).*/\2/p" | head -1)
     echo "$db ${pid:-none} $(proc_start "${pid:-0}")"
   done
 }
 
-node_hb_status() { timeout 30 cubrid heartbeat status 2>&1 </dev/null; }
+# hb_status: heartbeat status as it prints it, then a mark the caller decides by (not the message text, which the
+# engine translates): HB_NO_MASTER when no cub_master of this account runs (HA surely does not run; the status then
+# says "++ cubrid master is not running." with exit 1), HB_STATUS_TIMEOUT when it did not answer in 30 s (unknown)
+node_hb_status() {
+  local out rc
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null); rc=$?
+  printf '%s\n' "$out"
+  [ $rc -eq 124 ] && { echo "HB_STATUS_TIMEOUT"; return $rc; }
+  if ! cub_master_running || [[ $out == *"master is not running"* ]]; then echo "HB_NO_MASTER"; fi
+  return $rc
+}
 
 node_exists() { local p; for p in "$@"; do [ -e "$p" ] && echo "EXISTS $p" || echo "MISSING $p"; done; }
 # realpath <path>... : "REAL <path> <real path>" (links resolved; the part that does not exist yet stays as written)
@@ -893,16 +919,23 @@ node_job_state() {
 }
 # apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
 # node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
-# folder: "ROW <path>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>"
+# folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>"
 node_apply_rows() {
-  local db=$1 p out
+  local db=$1 p q out c st cs
   shift
   for p in "$@"; do
-    out=$(timeout 40 cubrid applyinfo -L "$p" -a "$db" 2>&1 </dev/null)
-    if printf '%s\n' "$out" | sed -n '/\*\*\* Applied Info/,/\*\*\* Copied/p' | grep -q '^Insert count'; then echo "ROW $p"
-    elif [[ $out == *"Can't generate the applied info"* ]]; then echo "NOROW $p"
-    else echo "UNKNOWN $p $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -1 | cut -c1-200)"
-    fi
+    # the row keeps the real path of the copy folder (applylogdb). applyinfo resolves the given path only when the
+    # folder still exists (log_applier.c), so a removed folder under a symbolic link is asked for by both forms
+    q=$(readlink -m "$p"); st="" cs=("$q")
+    [ "$q" = "$p" ] || cs+=("$p")
+    for c in "${cs[@]}"; do
+      out=$(timeout 40 "${EN[@]}" cubrid applyinfo -L "$c" -a "$db" 2>&1 </dev/null)
+      if printf '%s\n' "$out" | sed -n '/\*\*\* Applied Info/,/\*\*\* Copied/p' | grep -q '^Insert count'; then st="ROW $p $c"; break
+      elif [[ $out == *"Can't generate the applied info"* ]]; then st=${st:-"NOROW $p"}
+      else st="UNKNOWN $p $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -1 | cut -c1-200)"; break
+      fi
+    done
+    echo "$st"
   done
   return 0
 }
