@@ -116,7 +116,7 @@ ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
-CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=()
+CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300 MODE=add CONFIRM_NODE=0 CHANGED_ARG=()
@@ -148,6 +148,8 @@ while [ $# -gt 0 ]; do
     --hosts-entry) HOSTS_ARG+=("$2"); shift 2 ;;
     --confirm-full-restart) CONFIRM_FULL=1; shift ;;
     --clear-stale-locks) CLEAR_STALE=1; shift ;;
+    --take-over-lost-owner) TAKE_LOST=1; shift ;;
+    --cms-port) CMS_PORT=$2; shift 2 ;;
     --restart-later) RESTART_LATER=1; shift ;;
     --master-active-idle-sec) IDLE_SEC=$2; shift 2 ;;
     --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
@@ -1332,7 +1334,8 @@ action_for() {
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
-    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment" ;;
+    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
+    lock_owner_unreachable) echo "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty \$CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid" ;;
     stale_group_lock) echo "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over" ;;
     undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
     *) echo "See the message" ;;
@@ -2003,26 +2006,33 @@ rb_touched() {
 }
 
 # rb_check_ha: after a rollback, the nodes that ran HA before run it again (up to 60 s each to register); RB_NOTE.
-# A node where HA did not fully run when the job checked it is not asked (RB_HA_WARN says so). A node where it ran,
+# A node where HA did not fully run when the job checked it is not asked (RB_HA_WARN says so), unless the job stopped
+# or restarted HA there: then it is asked, and HA not running there is a warning (RB_HA_WARN_TOUCHED). A node where it ran,
 # that the job never stopped or restarted, and where it does not run now: RB_HA_WARN, not a failure (every undo is
 # done, nothing of the job is left there; holding the HA lock would not bring it back, and a new job refuses a
 # node that is not active or standby anyway). A node the job stopped or restarted: rollback_incomplete as before
 RB_HA_WARN=""
 rb_check_ha() {
-  local h i bad="" bf live
-  RB_HA_WARN="" RB_HA_WARN_NODES=""
+  local h i bad="" bf live partial
+  RB_HA_WARN="" RB_HA_WARN_NODES="" RB_HA_WARN_TOUCHED=""
   [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
   for h in "${EX_HOST[@]}" $( [ "${JOB[case]:-0}" = 1 ] || [ "${JOB[case]:-0}" = 2 ] || echo "$L"); do
     is_abandoned "$h" && continue
-    bf=$(ha_before_of "$h")
+    bf=$(ha_before_of "$h") partial=0
     if [ -n "$bf" ] && [ "${bf%%$'\t'*}" != ok ]; then
-      RB_HA_WARN+="${RB_HA_WARN:+; }$h: not checked, HA did not fully run there when the job started (${bf#*$'\t'})"
-      continue
+      if ! rb_touched "$h"; then
+        RB_HA_WARN+="${RB_HA_WARN:+; }$h: not checked, HA did not fully run there when the job started (${bf#*$'\t'})"
+        continue
+      fi
+      partial=1
     fi
     live=1
     for i in $(seq 1 13); do ha_live "$h" && { live=0; break; }; [ "$i" = 13 ] || sleep 5; done
     [ $live = 0 ] && continue
-    if [ -n "$bf" ] && ! rb_touched "$h"; then
+    if [ $partial = 1 ]; then
+      RB_HA_WARN+="${RB_HA_WARN:+; }$h: HA does not run now ($HA_LIVE_NOTE); it did not fully run there when the job started (${bf#*$'\t'}), and the job stopped or restarted it there"
+      RB_HA_WARN_TOUCHED+="${RB_HA_WARN_TOUCHED:+ }$h"
+    elif [ -n "$bf" ] && ! rb_touched "$h"; then
       RB_HA_WARN+="${RB_HA_WARN:+; }$h: HA does not run now ($HA_LIVE_NOTE); it ran when the job started and the job did not stop or restart it there"
       RB_HA_WARN_NODES+="${RB_HA_WARN_NODES:+ }$h"
     else
@@ -2431,7 +2441,7 @@ write_plan_apply() {
       [ "$AP_OVERALL" = 4 ] && cr+=(confirm_full_restart)
       { [ "$AP_OVERALL" = 2 ] || [ "$AP_OVERALL" = 3 ]; } && cr+=(confirm_node_restart)
     fi
-    [ ${#STALE_LOCKS[@]} -gt 0 ] && cr+=(clear_stale_locks)
+    read -ra sc <<< "$(stale_confirms)"; cr+=("${sc[@]}")
     printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s,"auto_rollback":%s,"stale_locks":%s}\n' "$(json_arr "${cr[@]}")" \
       "$(diff_json "${ENV_MISMATCH[@]}")" "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")" "$(json_arr "${WARN[@]}")" "$(auto_rollback_json)" "$(stale_locks_json)"
   } > "$tmp"
@@ -3072,7 +3082,7 @@ write_plan() {
     fi
     for h in "${NEW_HOST[@]}"; do [ -n "${N_OTHERS_UP[$h]// /}" ] && [ "$START_HA" = 1 ] && { conf+=("confirm_new_node_db_restart"); break; }; done
     [ "$FULL_RESTART" = 1 ] && conf+=("confirm_full_restart")
-    [ ${#STALE_LOCKS[@]} -gt 0 ] && conf+=("clear_stale_locks")
+    read -ra sc <<< "$(stale_confirms)"; conf+=("${sc[@]}")
     printf '"confirm_required":%s,"stale_locks":%s,' "$(json_arr "${conf[@]}")" "$(stale_locks_json)"
     printf '"new_node_databases":['
     first=1
@@ -3249,23 +3259,67 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
 }
 
 # ------------------------------------------------ the HA group lock (every node of the job, any manager of the group)
+# stale_confirms: the confirmations the plan's stale_locks need (clear_stale_locks: ended jobs; take_over_lost_owner:
+# lines whose holder's host does not answer)
+stale_confirms() {
+  local x c=0 o=0
+  for x in "${STALE_LOCKS[@]}"; do [ "${x##*$'\t'}" = owner_unreachable ] && o=1 || c=1; done
+  echo "$([ $c = 1 ] && echo clear_stale_locks) $([ $o = 1 ] && echo take_over_lost_owner)"
+}
+# owner_reach <host>: does the machine of a lock holder that cannot be asked answer on the network from here? Its ssh
+# port (the job's, else 22) and this manager's port (the nodes are taken to use the same one), 3 s each, as for an
+# abandoned node; a refused connection also answers. REACH_NOTE says what answered, or why nothing did
+owner_reach() {
+  local h=$1 a=$1 p ports=() i out rc
+  REACH_NOTE=""
+  [ -n "${GIVEN_IP[${h,,}]:-}" ] && a=${GIVEN_IP[${h,,}]}
+  for i in "${!EX_HOST[@]}"; do [ "${EX_HOST[$i]}" = "$h" ] && ports+=("${EX_PORT[$i]}"); done
+  for i in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$i]}" = "$h" ] && ports+=("${NEW_PORT[$i]}"); done
+  [ ${#ports[@]} -gt 0 ] || ports=(22)
+  [[ $CMS_PORT =~ ^[0-9]{1,5}$ ]] && ports+=("$CMS_PORT")
+  for p in "${ports[@]}"; do
+    out=$(LC_ALL=C LANG=C timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$a" "$p" 2>&1 </dev/null); rc=$?
+    if [ $rc = 0 ]; then REACH_NOTE+="${REACH_NOTE:+, }port $p accepts connections"
+    elif [[ $out == *refused* ]]; then REACH_NOTE+="${REACH_NOTE:+, }port $p refuses connections"
+    fi
+  done
+  [ -n "$REACH_NOTE" ] && { REACH_NOTE="$a: $REACH_NOTE"; return 0; }
+  if [[ $out == *"not known"* ]] || [[ $out == *"resolve"* ]]; then REACH_NOTE="$h does not resolve here"
+  else REACH_NOTE="$a: no answer on port ${ports[*]}"; fi
+  return 1
+}
 # group_lock <take|check>: the lock line on every node of the job (this host too; abandoned nodes left out). A line of
 # another job is judged by that job's state on its host (job_state): held (running, interrupted, rollback_blocked,
 # or stopped with its changes not undone) refuses this job (busy, lock_owner); ended is "stale": the plan lists it
 # (stale_locks, confirm clear_stale_locks), run takes it over only with --clear-stale-locks. A holder that cannot be
-# asked (not a node of this job, no answer) counts as held. On a refusal the locks taken here are let go.
+# asked (not a node of this job, no answer) counts as held while its machine answers on the network (owner_reach); when
+# it does not, the line is listed as stale with status owner_unreachable and taken over only with
+# --take-over-lost-owner (the machine is tried again right before). On a refusal the locks taken here are let go.
 group_lock() {
   local op=$1 h line oh ou ot st x task=ha_add_nodes
   [ "$MODE" = apply ] && task=ha_apply_config
   STALE_LOCKS=()
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
+    REACH_NOTE=""
     on_node "$h" 60 0 glock "$op" "$L" "$UUID" "$task" || { group_lock_free; fail precheck_failed "$h: cannot read the HA group lock: $(one_line "$OUT" | cut -c1-200)"; return 1; }
     if [[ $OUT == *GLOCK_OK* ]]; then [ "$op" = take ] && GL_TAKEN+=("$h"); continue; fi
     line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1)
     read -r oh ou ot _ <<< "$line"
     st=unknown
-    if [[ " $L ${EX_HOST[*]} ${NEW_HOST[*]} " == *" $oh "* ]] && on_node "$oh" 60 0 job_state "$ou"; then st=$OUT; fi
+    if [[ " $L ${EX_HOST[*]} ${NEW_HOST[*]} " == *" $oh "* ]] && ! is_abandoned "$oh" && on_node "$oh" 60 0 job_state "$ou"; then st=$OUT; fi
+    # the holder cannot be asked: its machine is tried on the network (the job that ran there is lost with it)
+    if [ "$st" = unknown ] && ! owner_reach "$oh"; then
+      if [ "$op" = take ] && [ "$TAKE_LOST" = 1 ]; then
+        on_node "$h" 60 0 glock force "$L" "$UUID" "$task" "$ou"
+        [[ $OUT == *GLOCK_OK* ]] && { GL_TAKEN+=("$h"); log "$h: the HA group lock of job $ou was taken over: its host $oh does not answer ($REACH_NOTE; confirmed take_over_lost_owner)"; continue; }
+        line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1); read -r oh ou ot _ <<< "$line"; REACH_NOTE="the line changed"
+      else
+        log "$h: the HA group lock of job $ou: its host $oh does not answer ($REACH_NOTE)"
+        STALE_LOCKS+=("$h"$'\t'"$oh"$'\t'"$ou"$'\t'"$ot"$'\t'owner_unreachable)
+        continue
+      fi
+    fi
     if [[ $st == *"HELD=no"* ]]; then
       if [ "$op" = take ] && [ "$CLEAR_STALE" = 1 ]; then
         on_node "$h" 60 0 glock force "$L" "$UUID" "$task" "$ou"
@@ -3279,12 +3333,21 @@ group_lock() {
     group_lock_free
     JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_task]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
     [ "$st" = unknown ] && JOB[lock_owner_status]=unknown
-    fail busy "$h: another job holds the HA group lock: $ot $ou from $oh (${JOB[lock_owner_status]})"
+    fail busy "$h: another job holds the HA group lock: $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
     return 1
   done
   if [ ${#STALE_LOCKS[@]} -gt 0 ] && [ "$op" = take ]; then
     group_lock_free
-    fail stale_group_lock "the HA group lock of ended jobs remains on: $(for x in "${STALE_LOCKS[@]}"; do printf '%s ' "${x%%$'\t'*}"; done)(confirm clear_stale_locks to take it over)"
+    local lost="" ended=""
+    for x in "${STALE_LOCKS[@]}"; do
+      tsplit "$x"
+      if [ "${TF[4]}" = owner_unreachable ]; then lost+="${TF[0]} (job ${TF[2]} of ${TF[1]}) "; else ended+="${TF[0]} "; fi
+    done
+    if [ -n "$lost" ]; then
+      fail lock_owner_unreachable "the HA group lock of a job whose host does not answer remains on: ${lost}(confirm take_over_lost_owner to take it over)${ended:+; of ended jobs on: ${ended}(confirm clear_stale_locks)}"
+    else
+      fail stale_group_lock "the HA group lock of ended jobs remains on: ${ended}(confirm clear_stale_locks to take it over)"
+    fi
     return 1
   fi
   return 0
@@ -3368,6 +3431,7 @@ rb_result() {
     JOB[rollback_result]=rolled_back_with_warnings JOB[rollback_warnings]=$RB_HA_WARN
     log "rolled back with warnings: $RB_HA_WARN"
     [ -n "$RB_HA_WARN_NODES" ] && a="Every change was undone. HA does not run on $RB_HA_WARN_NODES, which this job did not stop or restart: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start"
+    [ -n "$RB_HA_WARN_TOUCHED" ] && a="${a:-Every change was undone.}${a:+.} HA does not run on $RB_HA_WARN_TOUCHED, where it did not fully run when the job started and the job stopped or restarted it: check there whether it should run (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start if so"
   fi
   RB_ACTION=$a
   return 0

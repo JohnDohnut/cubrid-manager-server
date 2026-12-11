@@ -1408,7 +1408,8 @@ namespace
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
       { "ssh_failed", "See the message and the node's sshd log." },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
-      { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment." },
+      { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
+      { "lock_owner_unreachable", "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty $CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid." },
       { "stale_group_lock", "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over." },
       { "interrupted", "Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node." },
     };
@@ -3550,6 +3551,13 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  return give_up_job_dir ("cannot write " + dir + "/args", e);
 	}
     }
+  /* not kept in the job's arguments: a rollback does not inherit a run's confirmation. The manager's port is the one
+     tried on the host of a lock holder that cannot be asked (owner_unreachable) */
+  if ((action == "run" || action == "rollback") && req_str (request, "take_over_lost_owner") == "yes")
+    {
+      args.push_back ("--take-over-lost-owner");
+    }
+  args.insert (args.end (), { "--cms-port", std::to_string (sco.iCMS_port) });
   sweep_control_dirs ();
   if (action == "plan" && request["db_accounts"].isArray ())
     {
@@ -3926,7 +3934,9 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
     }
   response["undone"] = job["undone"];
   /* the job keeps the HA lock until it is rolled back (changes not undone, or the HA group stopped) */
-  response["lock_held"] = job["lock_held"] == "yes" || status == "rollback_blocked" || status == "interrupted";
+  /* as the lock is judged (lock_reserve, job_state): a killed plan or cleanup changed nothing and holds nothing */
+  response["lock_held"] = job["lock_held"] == "yes" || status == "rollback_blocked"
+    || (status == "interrupted" && job["action"] != "plan" && job["action"] != "cleanup");
   response["group_down"] = job["group_down"] == "yes";
   if (!job["lock_owner_uuid"].empty ())
     {
