@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261211.1
+SCRIPT_VERSION=5.0.0-20261211.2
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -913,7 +913,8 @@ node_job_state() {
   task=$(sed -n 's/^task=//p' "$d/job"); pid=$(sed -n 's/^pid=//p' "$d/job"); ps=$(sed -n 's/^pid_start=//p' "$d/job")
   lh=$(sed -n 's/^lock_held=//p' "$d/job")
   [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && alive=yes
-  [ "$st" = running ] && [ $alive = no ] && st=interrupted
+  # died after deciding its end (ending, written before it let go of the locks): that end, else interrupted
+  if [ "$st" = running ] && [ $alive = no ]; then st=$(sed -n 's/^ending=//p' "$d/job"); st=${st:-interrupted}; fi
   if [ $alive = yes ] || [ "$lh" = yes ] || [ "$st" = rollback_blocked ] || { [ "$st" = interrupted ] && [ "$act" != plan ] && [ "$act" != cleanup ]; }; then held=yes; fi
   printf 'STATUS=%s\nACTION=%s\nERROR=%s\nTASK=%s\nALIVE=%s\nHELD=%s\n' "${st:-unknown}" "$act" "$err" "$task" "$alive" "$held"
 }

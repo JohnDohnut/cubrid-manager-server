@@ -25,12 +25,23 @@ exec 4<&- 2>/dev/null
 # mark_interrupted <script arguments>: the script ended without its last state (killed): the job file says so, with
 # the error and what to do, instead of status=running (the lock stays held until the job is rolled back)
 mark_interrupted() {
-  local a prev="" jd="" f st step name at
+  local a prev="" jd="" f st step name at tail act
   for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
   f="$jd/job"
   [ -n "$jd" ] && [ -f "$f" ] || return 0
   st=$(sed -n 's/^status=//p' "$f" | head -1)
   [ "$st" = running ] || return 0
+  # it had decided its end (ending) and let go of the locks, then died before writing it: that end
+  st=$(sed -n 's/^ending=//p' "$f" | head -1)
+  if [ -n "$st" ]; then
+    awk -v now="$(date +%s)" -v st="$st" '
+      /^(status|phase|detail)=/ { next }
+      /^ended_at=/ { e = 1 }
+      { print }
+      END { print "status=" st; print "phase=done"; print "detail="; if (!e) print "ended_at=" now }' "$f" > "$f.tmp.watch" && mv -f "$f.tmp.watch" "$f"
+    echo "ha_watch.sh: the script ended before writing its last state ($st): job marked $st" >> "$jd/log"
+    return 0
+  fi
   # where it stopped: the step in the job file, else the step marked running in the step table
   step=$(sed -n 's/^step_no=//p' "$f" | head -1)
   name=$(sed -n 's/^step_name=//p' "$f" | head -1)
@@ -43,13 +54,20 @@ mark_interrupted() {
   if [ "$(sed -n 's/^phase=//p' "$f" | head -1)" = rollback ]; then at="during the rollback${at:+, $at}"
   elif [ -n "$at" ]; then at="during $at"
   else at="before its first step"; fi
-  awk -v now="$(date +%s)" -v at="$at" '
+  # a plan changes nothing; a cleanup only removes the old database folders the job kept aside
+  case $(sed -n 's/^action=//p' "$f" | head -1) in
+    plan) tail="a plan changes nothing on the nodes" act="Run the plan again" ;;
+    cleanup) tail="a cleanup only removes the old database folders the job kept aside, some may be gone already" act="Run the cleanup again: it removes the kept folders that are left" ;;
+    *) tail="what it changed so far stays until it is rolled back"
+       act="Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node" ;;
+  esac
+  awk -v now="$(date +%s)" -v at="$at" -v tail="$tail" -v act="$act" '
     /^(status|phase|error|message|error_action|ended_at|detail)=/ { next }
     { print }
     END {
       print "status=interrupted"; print "phase=done"; print "error=interrupted"; print "ended_at=" now; print "detail="
-      print "message=the job stopped without finishing (killed) " at "; what it changed so far stays until it is rolled back"
-      print "error_action=Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node"
+      print "message=the job stopped without finishing (killed) " at "; " tail
+      print "error_action=" act
     }' "$f" > "$f.tmp.watch" && mv -f "$f.tmp.watch" "$f"
   echo "ha_watch.sh: the script ended without its last state: job marked interrupted" >> "$jd/log"
   return 0

@@ -587,6 +587,7 @@ namespace
   string state_of (const string &dir, const string &name);
   bool valid_uuid (const string &u);
   string jobs_root ();
+  bool write_file (const string &path, const string &data, mode_t mode);
 
   /*
    * running: held while the script lives, and after it died without finishing (interrupted) until that job is rolled
@@ -611,6 +612,16 @@ namespace
 	    return false;
 	  }
 	std::map<string, string> job = key_values (state_of (jobs_root () + "/" + uuid, "job"));
+	if (job["status"] == "running" && !job["ending"].empty ())
+	  {
+	    /* it died after deciding its end, before it let go of this lock: held only if that end keeps it */
+	    if (job["lock_held"] == "yes" || job["ending"] == "rollback_blocked")
+	      {
+		*why = "job " + uuid + " ended (" + job["ending"] + ") holding the HA lock; roll it back first";
+		return true;
+	      }
+	    return false;
+	  }
 	if ((job["status"] == "running" || job["status"] == "interrupted") && job["action"] != "plan" && job["action"] != "cleanup")
 	  {
 	    *why = "job " + uuid + " stopped without finishing (interrupted); roll it back first";
@@ -1358,6 +1369,33 @@ namespace
   }
 
   /* what the user can do about an error, one line */
+  /* the end of a job whose script is gone while its file still says running: the end it had decided (ending, written
+   * before it let go of the locks; it died before writing its status), else interrupted */
+  string ended_as (std::map<string, string> &job)
+  {
+    return job["ending"].empty () ? string ("interrupted") : job["ending"];
+  }
+
+  /* a job that died after deciding its end: the job file gets that status (the rest of the file is already final) */
+  void settle_ending (const string &dir, std::map<string, string> &job)
+  {
+    job["status"] = job["ending"];
+    job["phase"] = "done";
+    if (job["ended_at"].empty ())
+      {
+	job["ended_at"] = std::to_string ((long) time (NULL));
+      }
+    string text;
+    for (const auto &kv : job)
+      {
+	text += kv.first + "=" + kv.second + "\n";
+      }
+    if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
+      {
+	unlink ((dir + "/job.tmp.status").c_str ());
+      }
+  }
+
   /* where a killed job stopped, for its message: the step in the job file (step_no, step_name), else the step marked
    * running in the step table; a rollback says so */
   string interrupted_at (const string &dir, std::map<string, string> &job)
@@ -2992,7 +3030,7 @@ ha_jobs (Json::Value &response)
       bool alive = proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"] && !job["pid_start"].empty ();
       if (st == "running" && !alive)
 	{
-	  st = "interrupted";
+	  st = ended_as (job);
 	}
       bool holds = alive || job["lock_held"] == "yes" || st == "rollback_blocked"
 	|| (st == "interrupted" && job["action"] != "plan" && job["action"] != "cleanup");
@@ -3371,6 +3409,10 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	{
 	  return give_up ("the job is still running: " + uuid);
 	}
+      if (job["status"] == "running" && !job["ending"].empty ())
+	{
+	  settle_ending (dir, job);	/* it had ended: a rollback or cleanup sees that end, not a killed job */
+	}
       std::istringstream in (saved);
       string line;
       while (std::getline (in, line))
@@ -3511,7 +3553,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  string hst = hj["status"];
 	  if (hst == "running" && proc_start ((pid_t) atoi (hj["pid"].c_str ())) != hj["pid_start"])
 	    {
-	      hst = "interrupted";
+	      hst = ended_as (hj);
 	    }
 	  char hn[256] = "";
 	  gethostname (hn, sizeof (hn) - 1);
@@ -3726,7 +3768,13 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
     }
   std::map<string, string> job = key_values (jobdata);
   string status = job["status"];
-  if (status == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
+  if (status == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"]
+      && !job["ending"].empty ())
+    {
+      status = job["ending"];	/* it died after deciding its end, before writing it (the locks were let go) */
+      settle_ending (dir, job);
+    }
+  else if (status == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
     {
       status = "interrupted";	/* the script is gone without finishing: `rollback` can undo what it did */
       /* the watcher marks the job file; when it is gone too (killed, a reboot), this does */
@@ -3734,9 +3782,14 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       job["status"] = status;
       job["phase"] = "done";
       job["error"] = "interrupted";
+      /* a plan changes nothing; a cleanup only removes the databases the job kept (a second one removes the rest) */
+      string act = job["action"];
       job["message"] = "the job stopped without finishing (killed) " + at
-	+ "; what it changed so far stays until it is rolled back";
-      job["error_action"] = action_of ("interrupted");
+	+ (act == "plan" ? string ("; a plan changes nothing on the nodes")
+	   : act == "cleanup" ? string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
+	   : string ("; what it changed so far stays until it is rolled back"));
+      job["error_action"] = act == "plan" ? string ("Run the plan again.")
+	: act == "cleanup" ? string ("Run the cleanup again: it removes the kept folders that are left.") : action_of ("interrupted");
       job["ended_at"] = std::to_string ((long) time (NULL));
       string text;
       for (const auto &kv : job)

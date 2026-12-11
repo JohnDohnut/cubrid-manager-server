@@ -231,7 +231,11 @@ lock_in_use() {   # 0 when another job holds the lock
     running)
       [ "$(proc_start "$p")" = "$t" ] && return 0
       [[ $u =~ ^[0-9a-f]+$ ]] || return 1
-      st=$(sed -n 's/^status=//p; s/^action=/action /p' "${JOB_DIR%/*}/$u/job" 2>/dev/null | tr '\n' ' ')
+      st=$(sed -n 's/^status=//p; s/^action=/action /p; s/^ending=/ending /p; s/^lock_held=/lock_held /p' "${JOB_DIR%/*}/$u/job" 2>/dev/null | tr '\n' ' ')
+      # it died after deciding its end (ending), before letting go of this lock: held only if that end keeps it
+      if [[ " $st " == *" ending "* ]] && [[ " $st " != *" ending  "* ]] && [[ " $st " == *" running "* ]]; then
+        [[ " $st " == *" lock_held yes "* || " $st " == *" ending rollback_blocked "* ]]; return
+      fi
       # a plan changes nothing: it does not hold the lock after it died (interrupted: marked by ha_watch.sh)
       [[ " $st " == *" running "* || " $st " == *" interrupted "* ]] && [[ " $st " != *" action plan "* ]] && [[ " $st " != *" action cleanup "* ]] ;;
     blocked) return 0 ;;
@@ -3457,7 +3461,9 @@ finish() {   # finish <status>
     JOB[error_action]="${JOB[error_action]:+${JOB[error_action]}. }What this job changed on ${ABANDON[*]} was not undone (listed in abandoned). If such a machine comes back, cubrid service start there starts HA with the job's settings (heartbeat in service= of [service] in cubrid.conf): before it starts again, remove heartbeat from service= there (or run cubrid heartbeat stop there at once), then put back the listed files by hand"
   fi
   # the locks first, the final state last: a status call that sees the job ended ends its ssh connections, and the
-  # group lock lines on the other nodes would stay
+  # group lock lines on the other nodes would stay. The end is decided before (ending): killed in between, the job
+  # is seen with that end (ha_watch.sh, the manager, job_state), not as interrupted
+  JOB[ending]=$1; job_write
   if [ "$1" = rollback_blocked ] || [ "${JOB[lock_held]:-}" = yes ]; then lock_edit lock_block_fn
   else
     # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
