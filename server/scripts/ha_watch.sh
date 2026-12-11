@@ -42,18 +42,27 @@ mark_interrupted() {
     echo "ha_watch.sh: the script ended before writing its last state ($st): job marked $st" >> "$jd/log"
     return 0
   fi
-  # where it stopped: the step in the job file, else the step marked running in the step table
-  step=$(sed -n 's/^step_no=//p' "$f" | head -1)
-  name=$(sed -n 's/^step_name=//p' "$f" | head -1)
-  if [ -z "$step" ] && [ -s "$jd/steps" ]; then
-    name=$(awk -F'\t' '$6 == "running" { n = $1; s = $2; if ($4 != "") s = s " " $4; if ($5 != "") s = s " " $5 }
-      END { if (n != "") print n "\t" s }' "$jd/steps")
-    step=${name%%$'\t'*}; name=${name#*$'\t'}
+  # where it stopped, as status shows it: a rollback from the job file (the undo in hand); a run or plan from the step
+  # table: the running step (else the first failed one), else the next pending one, else after the last one
+  if [ "$(sed -n 's/^phase=//p' "$f" | head -1)" = rollback ]; then
+    step=$(sed -n 's/^step_no=//p' "$f" | head -1)
+    name=$(sed -n 's/^step_name=//p' "$f" | head -1)
+    at=${step:+step $step${name:+ ($name)}}
+    at="during the rollback${at:+, $at}"
+  else
+    at=$( [ -s "$jd/steps" ] && awk -F'\t' '
+      { s = $2; if ($4 != "") s = s " " $4; if ($5 != "") s = s " " $5; r = "step " $1 " (" s ")" }
+      $6 == "running" { run = r } $6 == "failed" && fail == "" { fail = r } $6 == "pending" && pend == "" { pend = r }
+      { last = r }
+      END { if (run != "") print "during " run; else if (fail != "") print "during " fail
+            else if (pend != "") print "before " pend; else if (last != "") print "after " last }' "$jd/steps")
+    if [ -z "$at" ]; then   # a job file from before the step table was the record
+      step=$(sed -n 's/^step_no=//p' "$f" | head -1)
+      name=$(sed -n 's/^step_name=//p' "$f" | head -1)
+      at=${step:+during step $step${name:+ ($name)}}
+    fi
+    at=${at:-before its first step}
   fi
-  at=${step:+step $step${name:+ ($name)}}
-  if [ "$(sed -n 's/^phase=//p' "$f" | head -1)" = rollback ]; then at="during the rollback${at:+, $at}"
-  elif [ -n "$at" ]; then at="during $at"
-  else at="before its first step"; fi
   # a plan changes nothing; a cleanup only removes the old database folders the job kept aside
   case $(sed -n 's/^action=//p' "$f" | head -1) in
     plan) tail="a plan changes nothing on the nodes" act="Run the plan again" ;;

@@ -201,13 +201,8 @@ steps_write() {
   [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/steps"
 }
 step_add() { S_STAGE+=("$1"); S_ID+=("$2"); S_TITLE+=("$3"); S_NODE+=("$4"); S_DB+=("$5"); S_STATE+=(pending); S_DETAIL+=(""); }
-# a step that starts: its number and name go to the job file too (a job killed in it says where it stopped)
-step_set() {
-  S_STATE[$1]=$2; [ $# -ge 3 ] && S_DETAIL[$1]=$3; steps_write
-  if [ "$2" = running ]; then
-    JOB[step_no]=$(($1 + 1)) JOB[step_name]="${S_ID[$1]}${S_NODE[$1]:+ ${S_NODE[$1]}}${S_DB[$1]:+ ${S_DB[$1]}}"; job_write
-  fi
-}
+# the step table is the one record of where a run or plan is (a job killed in it says so from there, as status shows it)
+step_set() { S_STATE[$1]=$2; [ $# -ge 3 ] && S_DETAIL[$1]=$3; steps_write; }
 
 # ------------------------------------------------ lock: content-based, flock only while the file is changed
 
@@ -3544,7 +3539,6 @@ if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then JOB[auto_rollback]=$([ "$AU
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then
   S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
   steps_write
-  JOB[step_no]=1 JOB[step_name]=precheck
 fi
 job_write
 log "$PROG $ACTION (job $UUID)"
@@ -3613,6 +3607,8 @@ if [ "$ACTION" = rollback ]; then
   fi
   RB_NOTE=""
   RB_BEGUN=1; rm -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/inflight.before_rollback"
+  # step_no/step_name: the undo in hand, written by the rollback only (none from an earlier rollback)
+  unset 'JOB[step_no]' 'JOB[step_name]'
   rollback_all; rb=$?
   [ -n "${JOB[abandoned_actions]:-}" ] && JOB[message]="rolled back without ${ABANDON[*]}: what was left there is listed in abandoned"
   # the name files are back as the running cub_masters read them

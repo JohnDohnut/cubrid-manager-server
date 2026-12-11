@@ -1396,29 +1396,51 @@ namespace
       }
   }
 
-  /* where a killed job stopped, for its message: the step in the job file (step_no, step_name), else the step marked
-   * running in the step table; a rollback says so */
+  /* where a killed job stopped, for its message, as status shows it: a rollback from the job file (step_no, step_name:
+   * the undo in hand); a run or plan from the step table: the running step (else the first failed one), else the next
+   * pending one, else after the last one */
   string interrupted_at (const string &dir, std::map<string, string> &job)
   {
-    string no = job["step_no"], name = job["step_name"];
-    if (no.empty ())
-      {
-	for (const string &l : split (state_of (dir, "steps"), '\n'))
-	  {
-	    vector<string> f = split (l, '\t');
-	    if (f.size () >= 6 && f[5] == "running")
-	      {
-		no = f[0];
-		name = f[1] + (f[3].empty () ? "" : " " + f[3]) + (f[4].empty () ? "" : " " + f[4]);
-	      }
-	  }
-      }
-    string step = no.empty () ? "" : "step " + no + (name.empty () ? "" : " (" + name + ")");
     if (job["phase"] == "rollback")
       {
-	return "during the rollback" + (step.empty () ? "" : ", " + step);
+	string no = job["step_no"], name = job["step_name"];
+	return "during the rollback"
+	  + (no.empty () ? string ("") : ", step " + no + (name.empty () ? string ("") : " (" + name + ")"));
       }
-    return step.empty () ? "before its first step" : "during " + step;
+    string run, fail, pend, last;
+    for (const string &l : split (state_of (dir, "steps"), '\n'))
+      {
+	vector<string> f = split (l, '\t');
+	if (f.size () < 6)
+	  {
+	    continue;
+	  }
+	string r = "step " + f[0] + " (" + f[1] + (f[3].empty () ? "" : " " + f[3]) + (f[4].empty () ? "" : " " + f[4]) + ")";
+	if (f[5] == "running")
+	  {
+	    run = r;
+	  }
+	else if (f[5] == "failed" && fail.empty ())
+	  {
+	    fail = r;
+	  }
+	else if (f[5] == "pending" && pend.empty ())
+	  {
+	    pend = r;
+	  }
+	last = r;
+      }
+    if (!run.empty () || !fail.empty ())
+      {
+	return "during " + (run.empty () ? fail : run);
+      }
+    if (!pend.empty () || !last.empty ())
+      {
+	return pend.empty () ? "after " + last : "before " + pend;
+      }
+    /* a job file from before the step table was the record */
+    string no = job["step_no"], name = job["step_name"];
+    return no.empty () ? "before its first step" : "during step " + no + (name.empty () ? "" : " (" + name + ")");
   }
 
   string action_of (const string &code)
@@ -4115,9 +4137,9 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	}
       steps.append (s);
     }
-  if (cur == 0 && status == "running" && !steps.empty ())
+  if (cur == 0 && (status == "running" || status == "interrupted") && !steps.empty ())
     {
-      /* between two steps: the one that comes next (after the last one: the last one) */
+      /* between two steps: the one that comes next (after the last one: the last one), as a killed job's message says */
       cur = first_pending > 0 ? first_pending : (int) steps.size ();
     }
   response["steps"] = steps;
