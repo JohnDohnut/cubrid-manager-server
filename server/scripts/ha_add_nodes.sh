@@ -2019,7 +2019,7 @@ group_start() {
   for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
   if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (start it by hand from the node that has the newest data)"; return 1; fi
   # skipped only when the status surely shows no HA there; no answer stops it anyway (down is idempotent)
-  ha_surely_off() { on_node "$1" 60 0 hb_status; ! hb_no_answer && { [[ $OUT == *HB_NO_MASTER* ]] || [[ $OUT != *"HA-Node Info"* ]]; }; }
+  ha_surely_off() { on_node "$1" 60 0 hb_status; [ "$RC" = 0 ] && [[ $OUT != *"HA-Node Info"* ]]; }
   mh=${specs[0]%%/*}
   # the job failed before the first node stopped: the running group never read the edited files, nothing to restart
   if [ -z "${JOB[full_down_at]:-}" ]; then log "rollback: the full restart had not stopped any node: the HA group is left as it is"; return 0; fi
