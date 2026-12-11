@@ -1032,16 +1032,18 @@ earlier_busy() {
   return 0
 }
 
-# stale_copies <existing host>: a log copy folder <db>_<new slave> left by an earlier node of that name. Its applied
-# position stays in the database (db_ha_apply_info) and the new slave would be read from that old position.
+# stale_copies <host>: a log copy folder <db>_<new slave> left by an earlier node of that name, and its applied
+# position (db_ha_apply_info), which stays in the database without the folder. The master's applylogdb would read
+# the new node's log from that old position, end at once, and fail the master's start. Every node is checked (this
+# server and the existing nodes) and the findings are kept (STALE_DIRS, STALE_ROWS: "host<TAB>role<TAB>..."); the
+# job is refused once, after all of them (stale_report). 1 only when a node cannot be read
+STALE_DIRS=() STALE_ROWS=()
 stale_copies() {
-  local h=$1 x db p=() found rows=() tbl steps=""
+  local h=$1 role=$2 x db p=() found
   for x in "${NEW_SLAVES[@]}"; do for db in "${D[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done; done
   [ ${#p[@]} -eq 0 ] && return 0
   on_node "$h" 60 0 exists "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders"; return 1; }
-  found=$(printf '%s\n' "$OUT" | sed -n 's/^EXISTS //p' | tr '\n' ' ')
-  # the applied position of such a copy can stay without its folder (the folder removed by hand): the master's
-  # applylogdb would read the new node's log from that old position, end at once, and fail the master's start
+  for x in $(printf '%s\n' "$OUT" | sed -n 's/^EXISTS //p'); do STALE_DIRS+=("$h"$'\t'"$role"$'\t'"$x"); done
   for db in "${D[@]}"; do
     p=(); for x in "${NEW_SLAVES[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done
     on_node "$h" 300 0 apply_rows "$db" "${p[@]}" || { fail precheck_failed "$h: cannot read the applied positions of $db"; return 1; }
@@ -1049,22 +1051,40 @@ stale_copies() {
       fail precheck_failed "$h: cannot read the applied positions of $db: $(printf '%s\n' "$OUT" | grep -m1 '^UNKNOWN' | cut -c9-300)"; return 1
     fi
     # "ROW <folder> <path the row keeps>": the SQL names the row's own path (the real one when a link was resolved)
-    for x in $(printf '%s\n' "$OUT" | awk '$1 == "ROW" { print ($3 != "" ? $3 : $2) }'); do rows+=("$db $x"); done
+    for x in $(printf '%s\n' "$OUT" | awk '$1 == "ROW" { print ($3 != "" ? $3 : $2) }'); do STALE_ROWS+=("$h"$'\t'"$role"$'\t'"$db"$'\t'"$x"); done
   done
-  [ -z "$found" ] && [ ${#rows[@]} -eq 0 ] && return 0
-  # what to do, with the node's values: the row first (csql --sysadm as dba, on the master: a standby refuses
-  # writes), then the folder. The catalog is db_ha_apply_info up to 11.4, _db_ha_apply_info from 11.5
-  tbl=db_ha_apply_info
+  return 0
+}
+
+# stale_report: after every node was checked, one refusal with every finding, node by node with its role. A row
+# can be deleted only where the database takes writes (the master, or a server without HA): csql --sysadm as dba
+# (db_ha_apply_info up to 11.4, _db_ha_apply_info from 11.5). A slave or replica refuses it ("updates are
+# disabled"): its row stays until that node is the master (a role change); this job has no other way around it
+stale_report() {
+  [ ${#STALE_DIRS[@]} -eq 0 ] && [ ${#STALE_ROWS[@]} -eq 0 ] && return 0
+  local tbl=db_ha_apply_info e h role db pth steps="" what="" recs="" stuck=""
   case ${VERSION:-} in 11.[5-9]*|1[2-9].*|[2-9][0-9].*) tbl=_db_ha_apply_info ;; esac
-  for x in "${rows[@]}"; do
-    steps+="${steps:+; }on $h run csql --sysadm -u dba ${x%% *}@localhost, then DELETE FROM $tbl WHERE copied_log_path = '${x#* }'; then COMMIT"
+  for e in "${STALE_ROWS[@]}"; do
+    IFS=$'\t' read -r h role db pth <<< "$e"
+    recs+="$h:$role:row:$db:$pth;"
+    what+="${what:+, }$h ($role): applied position of $pth in $db"
+    case $role in
+      master|single) steps+="${steps:+; }on $h ($role) run csql --sysadm -u dba $db@localhost, then DELETE FROM $tbl WHERE copied_log_path = '$pth'; then COMMIT" ;;
+      *) stuck+="${stuck:+, }$h"
+         steps+="${steps:+; }on $h ($role) the applied position of $pth in $db cannot be deleted while $h is not the master (a $role refuses writes: updates are disabled); it can be deleted only after a role change makes $h the master, and removing the folder alone does not help" ;;
+    esac
   done
-  for x in $found; do steps+="${steps:+; }then remove the folder $x on $h"; done
-  STALE_ACTION="An earlier attempt to add a node with this name left its replication records on $h: $steps. Do it while $h is the master (a standby refuses writes), then run again"
-  if [ -n "$found" ]; then
-    fail stale_copy_folder "$h: replication data of an earlier node with the same name remains: $found${rows:+(and its applied position in the database)}"
-  else
-    fail stale_apply_info "$h: an earlier attempt to add a node with this name left its applied position (db_ha_apply_info) for $(for x in "${rows[@]}"; do printf '%s ' "${x#* }"; done)"
+  for e in "${STALE_DIRS[@]}"; do
+    IFS=$'\t' read -r h role pth <<< "$e"
+    recs+="$h:$role:folder::$pth;"
+    what+="${what:+, }$h ($role): folder $pth"
+    steps+="${steps:+; }on $h remove the folder $pth (after its row, when it has one)"
+  done
+  JOB[stale_records]=$recs
+  STALE_ACTION="An earlier attempt to add a node with this name left its replication records: $steps. Then run again"
+  [ -n "$stuck" ] && STALE_ACTION+=". On $stuck there is no way without a role change: until then a node of this name cannot be added (use another host name)"
+  if [ ${#STALE_DIRS[@]} -gt 0 ]; then fail stale_copy_folder "replication data of an earlier node with the same name remains: $what"
+  else fail stale_apply_info "an earlier attempt to add a node with this name left its applied position (db_ha_apply_info): $what"
   fi
   return 1
 }
@@ -1186,7 +1206,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
       fi
     done
     N_COPYBASE[$h]=$(kv "$info" HA_COPY_LOG_BASE); N_COPYBASE[$h]=${N_COPYBASE[$h]:-${N_CUBDB[$h]}}
-    stale_copies "$h" || return 1
+    stale_copies "$h" "${EX_ROLE[$(for k in "${!EX_HOST[@]}"; do [ "${EX_HOST[$k]}" = "$h" ] && echo "$k"; done)]}" || return 1
     [ "$ACTION" = run ] && ha_before_note "$h"
   else
     # a new node must not be in an HA setup (another group would lose this node)
@@ -1301,7 +1321,7 @@ action_for() {
     master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
     confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
-    stale_apply_info|stale_copy_folder) echo "${STALE_ACTION:-An earlier attempt to add a node with this name left its replication records on an existing node}" ;;
+    stale_apply_info|stale_copy_folder) echo "${STALE_ACTION:-An earlier attempt to add a node with this name left its replication records}" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
@@ -1323,7 +1343,9 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   local h=$1 db need=0 p r bad=0 path anc st
   if [ "$h" = "$L" ]; then
     earlier_busy "$L" || return 1
-    stale_copies "$L" || return 1
+    # this server too, then one refusal with the findings of every node (the existing nodes were checked in S2)
+    stale_copies "$L" "$LOCAL_STATE" || return 1
+    stale_report || return 1
     on_node "$L" 30 0 writable "$BK_PATH"
     if [[ $OUT != OK* ]]; then
       read -r _ path anc <<< "$OUT"

@@ -3916,6 +3916,25 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["auto_rollback_note"] = job["auto_rollback_note"];
   /* a rollback that undid everything: rolled_back, or rolled_back_with_warnings (HA not checked on a node where it
      did not fully run when the job started, or not running on a node the job did not stop or restart) */
+  /* stale_copy_folder / stale_apply_info: every record of an earlier node of the same name, node by node. A row can
+     be deleted only where the database takes writes (master, or single without HA); a slave or replica refuses */
+  Json::Value stale (Json::arrayValue);
+  for (const string &r : split (job["stale_records"], ';'))
+    {
+      vector<string> f = split (r, ':');
+      if (f.size () == 5 && !f[0].empty ())
+	{
+	  Json::Value e;
+	  e["node"] = f[0];
+	  e["role"] = f[1];
+	  e["kind"] = f[2];
+	  e["db"] = f[3];
+	  e["path"] = f[4];
+	  e["deletable"] = f[2] != "row" || f[1] == "master" || f[1] == "single";
+	  stale.append (e);
+	}
+    }
+  response["stale_records"] = stale;
   response["rollback_result"] = job["rollback_result"];
   response["rollback_warnings"] = job["rollback_warnings"];
   /* what the job has changed so far, in order (nothing is undone by itself) */
