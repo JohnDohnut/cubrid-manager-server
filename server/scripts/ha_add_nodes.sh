@@ -3306,7 +3306,7 @@ group_lock() {
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
     REACH_NOTE=""
-    on_node "$h" 60 0 glock "$op" "$L" "$UUID" "$task" || { group_lock_free; fail precheck_failed "$h: cannot read the HA group lock: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+    on_node "$h" 60 0 glock "$op" "$L" "$UUID" "$task" || { gl_refused_free; fail precheck_failed "$h: cannot read the HA group lock: $(one_line "$OUT" | cut -c1-200)"; return 1; }
     if [[ $OUT == *GLOCK_OK* ]]; then [ "$op" = take ] && GL_TAKEN+=("$h"); continue; fi
     line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1)
     read -r oh ou ot _ <<< "$line"
@@ -3334,14 +3334,14 @@ group_lock() {
         continue
       fi
     fi
-    group_lock_free
+    gl_refused_free
     JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_task]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
     [ "$st" = unknown ] && JOB[lock_owner_status]=unknown
     fail busy "$h: another job holds the HA group lock: $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
     return 1
   done
   if [ ${#STALE_LOCKS[@]} -gt 0 ] && [ "$op" = take ]; then
-    group_lock_free
+    gl_refused_free
     local lost="" ended=""
     for x in "${STALE_LOCKS[@]}"; do
       tsplit "$x"
@@ -3355,6 +3355,12 @@ group_lock() {
     return 1
   fi
   return 0
+}
+# gl_refused_free: on a refusal, the lines taken here are let go; not on a rollback of a job that holds the lock (its
+# lines are the run's, and stay with that job until it is rolled back)
+gl_refused_free() {
+  if [ "$ACTION" = rollback ] && rb_orig_held; then GL_TAKEN=(); return 0; fi
+  group_lock_free
 }
 # group_lock_free: lets go of this job's lock line on its nodes (not on abandoned ones; only a line of this job)
 group_lock_free() {
@@ -3441,7 +3447,43 @@ rb_result() {
   return 0
 }
 
+# rb_orig_held: the job being rolled back held the HA lock (as job_state judges it), from its file before this rollback
+rb_orig_held() {
+  local f="$JOB_DIR/job.before_rollback" st act lh
+  [ -s "$f" ] || return 1
+  st=$(sed -n 's/^status=//p' "$f" | head -1); act=$(sed -n 's/^action=//p' "$f" | head -1); lh=$(sed -n 's/^lock_held=//p' "$f" | head -1)
+  # its script is gone (the manager let this rollback start): its decided end, else interrupted
+  [ "$st" = running ] && { st=$(sed -n 's/^ending=//p' "$f" | head -1); st=${st:-interrupted}; }
+  [ "$lh" = yes ] || [ "$st" = rollback_blocked ] || { [ "$st" = interrupted ] && [ "$act" != plan ] && [ "$act" != cleanup ]; }
+}
+# rb_not_started <status>: a rollback that failed before it undid anything (the group lock refused, a check failed)
+# leaves the job as it was: its file comes back with the reason added, its lock stays held (blocked) if it held it,
+# its group lock lines stay
+rb_not_started() {
+  local code=${JOB[error]:-$1} msg=${JOB[message]:-} act ok=0 kvl
+  act=$(action_for "$code")
+  [ -n "${JOB[error_action]:-}" ] && act=${JOB[error_action]}
+  if rb_orig_held; then lock_edit lock_block_fn; ok=1; else lock_edit lock_free_fn; fi
+  # GL_TAKEN: lines this rollback added on nodes; a held job keeps them with its own, otherwise they go
+  [ $ok = 0 ] && [ ${#GL_TAKEN[@]} -gt 0 ] && group_lock_free
+  JOB=()
+  while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_rollback"
+  # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
+  [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
+  JOB[rollback_not_started]=$code
+  JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
+  JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
+  job_write
+  rm -f "$JOB_DIR/job.before_rollback"
+  [ -s "$JOB_DIR/inflight.before_rollback" ] && mv -f "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/inflight"
+  close_masters
+  log "the rollback did not start ($code: $msg): the job is left as it was"
+  exit 0
+}
+
 finish() {   # finish <status>
+  # a rollback that undid nothing leaves the job as it was
+  [ "$ACTION" = rollback ] && [ "${RB_BEGUN:-0}" = 0 ] && [ -s "$JOB_DIR/job.before_rollback" ] && rb_not_started "$1"
   # a job that stopped without undoing what it changed (or with the group stopped) keeps the lock
   case $1 in fail|cancelled)
     if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
@@ -3483,7 +3525,14 @@ if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
     case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|auto_rollback|auto_rollback_result|auto_rollback_note) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
+  # the job as it was: put back if the rollback fails before it undoes anything (rb_not_started)
+  # (and the command a killed job had in flight: every call on a node rewrites that file)
+  if [ "$ACTION" = rollback ]; then
+    cp -f "$JOB_DIR/job" "$JOB_DIR/job.before_rollback" 2>/dev/null || rm -f "$JOB_DIR/job.before_rollback"
+    rm -f "$JOB_DIR/inflight.before_rollback"; [ -s "$JOB_DIR/inflight" ] && cp -f "$JOB_DIR/inflight" "$JOB_DIR/inflight.before_rollback"
+  fi
 fi
+RB_BEGUN=0
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
 JOB[task]=$([ "$MODE" = apply ] && echo ha_apply_config || echo ha_add_nodes)
@@ -3497,7 +3546,9 @@ fi
 job_write
 log "$PROG $ACTION (job $UUID)"
 if ! lock_edit lock_take_fn; then
-  JOB[error]=busy; JOB[message]="another job holds the lock (roll back a stopped job first): $LOCKED"; JOB[error_action]=$(action_for busy); job_write
+  JOB[error]=busy; JOB[message]="another job holds the lock (roll back a stopped job first): $LOCKED"; JOB[error_action]=$(action_for busy)
+  [ "$ACTION" = rollback ] && finish fail
+  job_write
   JOB[status]=fail; JOB[phase]=done; job_write
   exit 1
 fi
@@ -3558,6 +3609,7 @@ if [ "$ACTION" = rollback ]; then
     log "rollback without ${ABANDON[*]} (abandoned by the user): their undo lines are left"
   fi
   RB_NOTE=""
+  RB_BEGUN=1; rm -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/inflight.before_rollback"
   rollback_all; rb=$?
   [ -n "${JOB[abandoned_actions]:-}" ] && JOB[message]="rolled back without ${ABANDON[*]}: what was left there is listed in abandoned"
   # the name files are back as the running cub_masters read them

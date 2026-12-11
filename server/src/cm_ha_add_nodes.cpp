@@ -4028,6 +4028,10 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
     }
   response["stale_records"] = stale;
   /* force_unlock: the state the job had before its lock was removed, and when */
+  if (!job["rollback_not_started"].empty ())
+    {
+      response["rollback_not_started"] = job["rollback_not_started"];	/* the job is as it was: why the rollback did not start */
+    }
   if (!job["force_unlocked_from"].empty ())
     {
       response["force_unlocked_from"] = job["force_unlocked_from"];
