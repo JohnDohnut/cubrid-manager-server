@@ -3584,9 +3584,11 @@ hold_lock() {
   if group_down; then
     JOB[group_down]=yes
     a="The HA group is stopped (since $(date -d "@${JOB[full_down_at]}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${JOB[full_down_at]}"))"
-    if is_abandoned "$MASTER_HOST"; then
-      # the undo that starts the group belongs to the old master: left out with it
-      a+=" and the old master $MASTER_HOST was left out of the rollback, so the rollback does not start the group: start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
+    # the undo that starts the group (group_start) belongs to the old master: left out with it
+    local gs
+    gs=$(awk -F'\t' '$1 == "U" && $5 == "group_start" { print $4; exit }' "$UNDO" 2>/dev/null); gs=${gs:-$MASTER_HOST}
+    if [ -n "$gs" ] && is_abandoned "$gs"; then
+      a+=" and the old master $gs was left out of the rollback, so the rollback does not start the group: start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
     else
       a+=": roll this job back (action rollback) to start it again from the old master"
     fi
