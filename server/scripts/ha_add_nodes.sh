@@ -2389,6 +2389,8 @@ write_plan_apply() {
     for e in "${AP_CHANGES[@]}"; do
       tsplit "$e"; h=${TF[0]} f=${TF[1]} k=${TF[2]} rv=${TF[3]} fv=${TF[4]} by=${TF[5]} lv=${TF[6]} why=${TF[7]}
       [ $first = 1 ] || printf ','; first=0
+      # a change on the master needs what its node needs: it restarts only with the whole group
+      if [ "$h" = "$MASTER_HOST" ] && [ "$lv" = 2 ]; then lv=4 why+="; on the master this is the full restart"; fi
       local nd=${AP_NAMES[$lv]:-refuse}; [ "$lv" = 9 ] && nd=refuse
       printf '{"host":%s,"file":%s,"key":%s,"running_value":%s,"file_value":%s,"detected_by":%s,"needed":%s,"reason":%s}' \
         "$(json_str "$h")" "$(json_str "$f")" "$(json_str "$k")" "$(json_str "$rv")" "$(json_str "$fv")" "$(json_str "$by")" "$(json_str "$nd")" "$(json_str "$why")"
