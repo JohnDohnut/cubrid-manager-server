@@ -2097,21 +2097,21 @@ group_start() {
 # ------------------------------------------------ G: apply changed HA settings to a running group (--mode apply)
 
 # The files were changed (the manager's editor, or by hand); this mode finds what changed on each node and applies
-# it: hb reload, a heartbeat restart of a slave or replica (its databases and replication processes), a cub_master
-# restart of a slave or replica, or the full restart (stop every node, start from the old master) when the master or
-# every node has to restart. The judgement per key: HA_설정적용_판정근거.md (engine flags PRM_RELOADABLE, who reads
-# what when). Levels: 0 nothing to do, 1 reload, 2 HA restart of the node, 3 cub_master restart of the node,
-# 4 full restart, 9 refused.
+# it in two ways only (12-13): a changed slave or replica restarts alone (node restart: heartbeat, its databases and
+# broker, and cub_master, so every key of the node's files is read again), one node at a time, each checked for its
+# replication before the next; a changed master, or a key every node has to share, is the full restart (stop every
+# node, start from the old master). The judgement per key: HA_설정적용_판정근거.md (who reads what when).
+# Levels: 0 nothing to do, 2 node restart, 4 full restart, 9 refused.
 AP_CHANGES=()   # "host<TAB>file<TAB>key<TAB>running value<TAB>file value<TAB>detected_by<TAB>level<TAB>reason"
 declare -A AP_LEVEL=() AP_KEYS=() AP_FILEV=()
 AP_OVERALL=0 AP_REFUSE_MSG=""
-AP_NAMES=(none reload node_restart node_restart full_restart)
+AP_NAMES=(none none node_restart node_restart full_restart)
 
 ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
   local sec="" key=$2 db
   if [[ $key == \[*\]\ * ]]; then sec=${key%%]*}; sec=${sec#[}; key=${key#*] }; fi
   case $1 in
-    cubrid_hosts.conf) echo "3 each process reads cubrid_hosts.conf once, when it first looks up a name: cub_master has to start again"; return ;;
+    cubrid_hosts.conf) echo "2 each process reads cubrid_hosts.conf once, when it first looks up a name: the node restarts with cub_master"; return ;;
     databases.txt) echo "0 read whenever a database is looked up: applies at the next connection"; return ;;
   esac
   if [ -n "$sec" ] && [ "$sec" != common ]; then
@@ -2124,7 +2124,7 @@ ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
         elif [[ " ${D[*]} " == *" $db "* ]]; then echo "2 the database server reads it when it starts"
         else echo "0 $db is not an HA database: not applied by this task"
         fi ;;
-      *) echo "3 a setting of section [$sec]: applied by restarting the node with cub_master" ;;
+      *) echo "2 a setting of section [$sec]: applied by restarting the node with cub_master" ;;
     esac
     return
   fi
@@ -2132,17 +2132,17 @@ ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
   case $1 in
     cubrid.conf)
       case $2 in
-        use_user_hosts) echo "3 use_user_hosts is read when each process starts: cub_master has to start again" ;;
+        use_user_hosts) echo "2 use_user_hosts is read when each process starts: the node restarts with cub_master" ;;
         ha_mode) echo "9 turning HA on or off is not applied by this task" ;;
-        '*') echo "3 cubrid.conf changed after cub_master started and the changed keys are unknown" ;;
+        '*') echo "2 cubrid.conf changed after cub_master started and the changed keys are unknown: the node restarts with cub_master" ;;
         *) echo "0 not an HA setting: not applied by this task" ;;
       esac
       return ;;
   esac
   # the names are the engine's PRM_NAME_* (system_parameter.c); a key not listed is judged as read by cub_master
   case $2 in
-    ha_ping_hosts|ha_tcp_ping_hosts|ha_ping_timeout|ha_check_disk_failure_interval) echo "1 hb reload applies it" ;;
-    ha_node_list|ha_replica_list) echo "1 hb reload applies the order (the same nodes)" ;;
+    ha_ping_hosts|ha_tcp_ping_hosts|ha_ping_timeout|ha_check_disk_failure_interval) echo "2 cub_master reads it when it starts: the node restarts" ;;
+    ha_node_list|ha_replica_list) echo "4 the order of the same nodes: every node has to use the same order" ;;
     ha_copy_sync_mode|ha_apply_max_mem_size) echo "2 heartbeat start passes it to copylogdb and applylogdb" ;;
     ha_copy_log_timeout|ha_delay_limit|ha_delay_limit_delta) echo "2 the database server reads it when it starts" ;;
     ha_applylogdb_retry_error_list|ha_applylogdb_ignore_error_list|ha_applylogdb_log_wait_time_in_secs|\
@@ -2152,8 +2152,8 @@ ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
     ha_port_id) echo "4 cub_master binds the port when it starts and every node has to use the same one" ;;
     ha_copy_log_base) echo "9 the applied positions are kept per log copy path: the copies would start again from nothing" ;;
     ha_db_list) echo "9 putting a database into HA or taking it out is not applied by this task" ;;
-    '*') echo "3 cubrid_ha.conf changed after cub_master started and the changed keys are unknown" ;;
-    *) echo "3 cub_master reads it when it starts (not reloadable)" ;;
+    '*') echo "2 cubrid_ha.conf changed after cub_master started and the changed keys are unknown: the node restarts with cub_master" ;;
+    *) echo "2 cub_master reads it when it starts: the node restarts with cub_master" ;;
   esac
 }
 
@@ -2307,7 +2307,7 @@ ap_detect() {
   AP_OVERALL=0
   for h in $L "${EX_HOST[@]}"; do
     # the master cannot restart alone (a failover): its restart is the full restart
-    [ "$h" = "$MASTER_HOST" ] && { [ "${AP_LEVEL[$h]}" = 2 ] || [ "${AP_LEVEL[$h]}" = 3 ]; } && AP_LEVEL[$h]=4
+    [ "$h" = "$MASTER_HOST" ] && [ "${AP_LEVEL[$h]}" = 2 ] && AP_LEVEL[$h]=4
     [ "${AP_LEVEL[$h]}" -gt "$AP_OVERALL" ] && AP_OVERALL=${AP_LEVEL[$h]}
   done
   [ "$AP_OVERALL" = 4 ] && [ "$RESTART_LATER" = 0 ] && FULL_RESTART=1
@@ -2324,28 +2324,26 @@ ap_build_steps() {
     step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
     for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the node" "$h" ""; done
     for h in $(existing_order); do step_add S18 full_rest "Full restart: start the broker and other databases that ran before" "$h" ""; done
-  else
-    for h in $(existing_order); do [ "${AP_LEVEL[$h]}" = 1 ] && step_add A1 apply_reload "Reload the HA settings (hb reload)" "$h" ""; done
+  elif [ "$AP_OVERALL" -ge 2 ]; then
+    # (a full restart without restart_later is the branch above)
     if [ "$RESTART_LATER" = 0 ]; then
+      # one node at a time: the next one restarts only after this one copies and applies the master's log again
       for h in $(existing_order); do
-        [ "${AP_LEVEL[$h]}" = 2 ] && step_add A2 apply_hb_restart "Restart HA on the node (heartbeat stop, start)" "$h" ""
-        [ "${AP_LEVEL[$h]}" = 3 ] && step_add A3 apply_master_restart "Restart the node with cub_master (HA, databases, broker)" "$h" ""
+        [ "${AP_LEVEL[$h]}" = 2 ] || continue
+        step_add A2 apply_node_restart "Restart the node (HA, its databases and broker, cub_master)" "$h" ""
+        step_add S19 verify "Check the node's replication from the master" "$h" ""
       done
     else
       step_add A4 apply_pending "Record the nodes that still need a restart" "" ""
     fi
   fi
-  if [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" -le 1 ]; then
-    if [ "$AP_OVERALL" -ge 1 ]; then
+  if [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" = 0 ]; then
+    if [ "$FULL_RESTART" = 1 ]; then
       for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
     fi
-    # the copies of the files follow them (also when nothing needed a restart or a reload)
+    # the copies of the files follow them (also when nothing needed a restart)
     [ ${#AP_CHANGES[@]} -gt 0 ] && for h in $(existing_order); do step_add A5 apply_mark "Remember the applied settings" "$h" ""; done
   fi
-}
-
-st_apply_reload() {   # <no> <host>
-  on_node "$2" 300 0 reload || { fail command_failed "$2: cubrid heartbeat reload failed: $(one_line "$OUT" | cut -c1-300)"; return 1; }
 }
 
 # node_up <host> <spec>: undo of a node restart: HA (when it does not run), then what ran before besides HA
@@ -2356,13 +2354,7 @@ node_up() {
   on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ }
 }
 
-st_apply_hb_restart() {   # <no> <host>: a slave or replica; its databases and replication processes start again
-  local no=$1 h=$2
-  undo_add "$no" "$h" node_up "$(fr_spec "$h")"
-  on_node "$h" 900 0 hb_restart || { fail command_failed "$h: heartbeat stop and start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
-}
-
-st_apply_master_restart() {   # <no> <host>: a slave or replica with its cub_master (the same stop as the full restart)
+st_apply_node_restart() {   # <no> <host>: a slave or replica with its cub_master (the same stop as the full restart)
   local no=$1 h=$2
   undo_add "$no" "$h" node_up "$(fr_spec "$h")"
   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
@@ -2375,7 +2367,7 @@ st_apply_pending() {   # restart_later: what still needs a restart, per node
   local h codes
   for h in $(existing_order); do
     [ "${AP_LEVEL[$h]}" -ge 2 ] || continue
-    codes=apply_node_restart; [ "${AP_LEVEL[$h]}" = 3 ] && codes=apply_master_restart; [ "${AP_LEVEL[$h]}" = 4 ] && codes=apply_full_restart
+    codes=apply_node_restart; [ "${AP_LEVEL[$h]}" = 4 ] && codes=apply_full_restart
     printf '%s\t%s\t%s\n' "$h" "$codes" "changed: ${AP_KEYS[$h]}; applied when the node (or the group) restarts" >> "$JOB_DIR/restart_pending"
   done
 }
@@ -2414,7 +2406,7 @@ write_plan_apply() {
     first=1
     local act fr_done=0
     for i in "${!S_ID[@]}"; do
-      case ${S_ID[$i]} in apply_reload) act=reload ;; apply_hb_restart) act=hb_restart ;; apply_master_restart) act=master_restart ;; full_stop) act=full_restart ;; *) continue ;; esac
+      case ${S_ID[$i]} in apply_node_restart) act=node_restart ;; full_stop) act=full_restart ;; *) continue ;; esac
       if [ "$act" = full_restart ]; then [ $fr_done = 1 ] && continue; fr_done=1; fi
       [ $first = 1 ] || printf ','; first=0
       if [ "$act" = full_restart ]; then printf '{"host":"","action":"full_restart"}'; else printf '{"host":%s,"action":%s}' "$(json_str "${S_NODE[$i]}")" "$(json_str "$act")"; fi
@@ -2439,7 +2431,7 @@ write_plan_apply() {
     local cr=()
     if [ "$RESTART_LATER" = 0 ]; then
       [ "$AP_OVERALL" = 4 ] && cr+=(confirm_full_restart)
-      { [ "$AP_OVERALL" = 2 ] || [ "$AP_OVERALL" = 3 ]; } && cr+=(confirm_node_restart)
+      [ "$AP_OVERALL" = 2 ] && cr+=(confirm_node_restart)
     fi
     read -ra sc <<< "$(stale_confirms)"; cr+=("${sc[@]}")
     printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s,"auto_rollback":%s,"stale_locks":%s}\n' "$(json_arr "${cr[@]}")" \
@@ -2716,9 +2708,7 @@ run_step() {   # run_step <index>
     full_start_existing) st_full_start_existing "$no" "$h" ;;
     full_rest) st_full_rest "$no" "$h" ;;
     verify) st_verify "$no" "$h" ;;
-    apply_reload) st_apply_reload "$no" "$h" ;;
-    apply_hb_restart) st_apply_hb_restart "$no" "$h" ;;
-    apply_master_restart) st_apply_master_restart "$no" "$h" ;;
+    apply_node_restart) st_apply_node_restart "$no" "$h" ;;
     apply_pending) st_apply_pending ;;
     apply_mark) st_apply_mark "$no" "$h" ;;
     verify_existing) st_verify_existing ;;
@@ -3699,7 +3689,7 @@ if [ "$MODE" = apply ]; then
     JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, then the others)"
     JOB[error_action]=$(action_for confirm_full_restart); finish fail
   fi
-  if [ "$RESTART_LATER" = 0 ] && { [ "$AP_OVERALL" = 2 ] || [ "$AP_OVERALL" = 3 ]; } && [ "$CONFIRM_NODE" != 1 ]; then
+  if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 2 ] && [ "$CONFIRM_NODE" != 1 ]; then
     local_r=""; for h in $(existing_order); do [ "${AP_LEVEL[$h]}" -ge 2 ] && local_r+="${local_r:+, }$h"; done
     JOB[error]=confirm_node_restart; JOB[message]="these nodes restart one by one (the master keeps running): $local_r"
     JOB[error_action]=$(action_for confirm_node_restart); finish fail
