@@ -51,10 +51,16 @@
 #     --service-heartbeat <yes|no>    the nodes this job sets up (the promoted server, the new nodes) get heartbeat in
 #                                     cubrid.conf [service] service= (yes, the default) or not (no)
 #     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
+#     --confirm-old-records-removal   (run) remove what an earlier node of a name being added left on the nodes (its
+#                                     log copy folders and applied positions, the plan's old_records), as the manual's
+#                                     steps for removing a slave do, before the backup
+#     --dba-passwords-fd5             (run) the dba password of each database comes on descriptor 5 from the manager
 #
-# Every value is an argument; nothing in this file is meant to be edited. Passwords never reach this script: the
-# manager logs in to every node first (one ssh ControlMaster per node) and gives the job's ssh settings file
-# (--ssh-config); every ssh here goes through those connections with all authentication turned off.
+# Every value is an argument; nothing in this file is meant to be edited. The OS passwords never reach this script:
+# the manager logs in to every node first (one ssh ControlMaster per node) and gives the job's ssh settings file
+# (--ssh-config); every ssh here goes through those connections with all authentication turned off. The dba
+# passwords (only to remove old_records) come once through a pipe on descriptor 5, "<db>NUL<password>NUL" pairs, and
+# stay in this shell's memory until the removal ends; csql gets each at its own prompt (tty_csql).
 #
 # Work on a node runs the installed node script: "ssh <node> <$CUBRID>/share/cms/ha_node.sh" with the call on stdin;
 # this server runs its own ha_node.sh the same way. --node-script-sha256 is the manager's reference hash of it.
@@ -120,6 +126,7 @@ CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300 MODE=add CONFIRM_NODE=0 CHANGED_ARG=()
+CONFIRM_OLDREC=0 DBA_PW_FD=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -158,11 +165,20 @@ while [ $# -gt 0 ]; do
     --mode) MODE=$2; shift 2 ;;
     --changed-key) CHANGED_ARG+=("$2"); shift 2 ;;
     --confirm-node-restart) CONFIRM_NODE=1; shift ;;
+    --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
+    --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 case $ACTION in plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
+# the dba passwords: read once into memory (never exported, never in JOB or the log), then the pipe is closed
+declare -A DBA_PW=()
+if [ "$DBA_PW_FD" = 1 ]; then
+  while IFS= read -r -d '' _k <&5 && IFS= read -r -d '' _v <&5; do valid_name "$_k" && DBA_PW[$_k]=$_v; done
+  _v=""; _k=""
+  exec 5<&-
+fi
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
 [[ $IDLE_SEC =~ ^[0-9]{1,5}$ ]] && [ "$IDLE_SEC" -ge 10 ] || { echo "$PROG: bad --master-active-idle-sec (10 or more)" >&2; exit 2; }
 [[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
@@ -1039,18 +1055,26 @@ earlier_busy() {
   return 0
 }
 
-# stale_copies <host>: a log copy folder <db>_<new slave> left by an earlier node of that name, and its applied
-# position (db_ha_apply_info), which stays in the database without the folder. The master's applylogdb would read
-# the new node's log from that old position, end at once, and fail the master's start. Every node is checked (this
-# server and the existing nodes) and the findings are kept (STALE_DIRS, STALE_ROWS: "host<TAB>role<TAB>..."); the
-# job is refused once, after all of them (stale_report). 1 only when a node cannot be read
-STALE_DIRS=() STALE_ROWS=()
+# stale_copies <host> <role>: what an earlier node of a name being added left on <host>: its log copy folder
+# <copy base>/<db>_<new slave> and its applied position (the db_ha_apply_info row of that folder), which stays in the
+# database without the folder. The master's applylogdb would read the new node's log from that old position, end at
+# once, and fail the master's start; on a slave or replica the same happens to that node. Every node is checked (this
+# server and the existing nodes); the findings go to OLDREC, one entry per node, database and name:
+# "host<TAB>role<TAB>db<TAB>name<TAB>folder<TAB>folder there 0|1<TAB>row's path or empty<TAB>processes on it". The
+# job removes them before the backup (old_records_*) once the run confirms it. 1 only when a node cannot be read
+OLDREC=() OLDREC_PROCS=() OLDREC_DBS=()
 stale_copies() {
-  local h=$1 role=$2 x db p=() found
+  local h=$1 role=$2 x db p=() ln dir lg n rowp
+  local -A d_there=() d_procs=() d_row=()
   for x in "${NEW_SLAVES[@]}"; do for db in "${D[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done; done
   [ ${#p[@]} -eq 0 ] && return 0
-  on_node "$h" 60 0 exists "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders"; return 1; }
-  for x in $(printf '%s\n' "$OUT" | sed -n 's/^EXISTS //p'); do STALE_DIRS+=("$h"$'\t'"$role"$'\t'"$x"); done
+  on_node "$h" 60 0 old_copies check "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+  while IFS= read -r ln; do
+    case $ln in
+      "OLD "*) read -r _ x dir lg n <<< "$ln"; d_there[$x]=$dir; d_procs[$x]=$n ;;
+      "PROC "*) OLDREC_PROCS+=("$h"$'\t'"${ln#PROC }") ;;
+    esac
+  done <<< "$OUT"
   for db in "${D[@]}"; do
     p=(); for x in "${NEW_SLAVES[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done
     on_node "$h" 300 0 apply_rows "$db" "${p[@]}" || { fail precheck_failed "$h: cannot read the applied positions of $db"; return 1; }
@@ -1058,42 +1082,38 @@ stale_copies() {
       fail precheck_failed "$h: cannot read the applied positions of $db: $(printf '%s\n' "$OUT" | grep -m1 '^UNKNOWN' | cut -c9-300)"; return 1
     fi
     # "ROW <folder> <path the row keeps>": the SQL names the row's own path (the real one when a link was resolved)
-    for x in $(printf '%s\n' "$OUT" | awk '$1 == "ROW" { print ($3 != "" ? $3 : $2) }'); do STALE_ROWS+=("$h"$'\t'"$role"$'\t'"$db"$'\t'"$x"); done
+    while read -r _ x rowp; do d_row[$x]=${rowp:-$x}; done < <(printf '%s\n' "$OUT" | awk '$1 == "ROW"')
+    for x in "${NEW_SLAVES[@]}"; do
+      ln="${N_COPYBASE[$h]}/${db}_$x"
+      [ "${d_there[$ln]:-0}" = 1 ] || [ -n "${d_row[$ln]:-}" ] || [ "${d_procs[$ln]:-0}" != 0 ] || continue
+      OLDREC+=("$h"$'\t'"$role"$'\t'"$db"$'\t'"$x"$'\t'"$ln"$'\t'"${d_there[$ln]:-0}"$'\t'"${d_row[$ln]:-}"$'\t'"${d_procs[$ln]:-0}")
+    done
   done
   return 0
 }
 
-# stale_report: after every node was checked, one refusal with every finding, node by node with its role. A row
-# can be deleted only where the database takes writes (the master, or a server without HA): csql --sysadm as dba
-# (db_ha_apply_info up to 11.4, _db_ha_apply_info from 11.5). A slave or replica refuses it ("updates are
-# disabled"): its row stays until that node is the master (a role change); this job has no other way around it
+# stale_report: after every node was checked. Nothing found: nothing to do. Found: the plan lists it (old_records)
+# and the run removes it before the backup once confirmed (--confirm-old-records-removal). A copylogdb or applylogdb
+# that still runs on such a folder refuses the job: the node still has the earlier node in its running HA lists, and
+# whatever is removed comes back at once (applylogdb writes its row again)
 stale_report() {
-  [ ${#STALE_DIRS[@]} -eq 0 ] && [ ${#STALE_ROWS[@]} -eq 0 ] && return 0
-  local tbl=db_ha_apply_info e h role db pth steps="" what="" recs="" stuck=""
-  case ${VERSION:-} in 11.[5-9]*|1[2-9].*|[2-9][0-9].*) tbl=_db_ha_apply_info ;; esac
-  for e in "${STALE_ROWS[@]}"; do
-    IFS=$'\t' read -r h role db pth <<< "$e"
-    recs+="$h:$role:row:$db:$pth;"
-    what+="${what:+, }$h ($role): applied position of $pth in $db"
-    case $role in
-      master|single) steps+="${steps:+; }on $h ($role) run csql --sysadm -u dba $db@localhost, then DELETE FROM $tbl WHERE copied_log_path = '$pth'; then COMMIT" ;;
-      *) stuck+="${stuck:+, }$h"
-         steps+="${steps:+; }on $h ($role) the applied position of $pth in $db cannot be deleted while $h is not the master (a $role refuses writes: updates are disabled); it can be deleted only after a role change makes $h the master, and removing the folder alone does not help" ;;
-    esac
+  local e h role db x dir there rowp procs recs="" busy=""
+  OLDREC_DBS=()
+  [ ${#OLDREC[@]} -eq 0 ] && return 0
+  for e in "${OLDREC[@]}"; do
+    IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+    recs+="$h:$role:$db:$x:$dir:$there:$rowp:$procs;"
+    [ -n "$rowp" ] && [[ " ${OLDREC_DBS[*]} " != *" $db "* ]] && OLDREC_DBS+=("$db")
+    [ "$procs" != 0 ] && busy+="${busy:+, }$h ($role): $dir"
   done
-  for e in "${STALE_DIRS[@]}"; do
-    IFS=$'\t' read -r h role pth <<< "$e"
-    recs+="$h:$role:folder::$pth;"
-    what+="${what:+, }$h ($role): folder $pth"
-    steps+="${steps:+; }on $h remove the folder $pth (after its row, when it has one)"
-  done
-  JOB[stale_records]=$recs
-  STALE_ACTION="An earlier attempt to add a node with this name left its replication records: $steps. Then run again"
-  [ -n "$stuck" ] && STALE_ACTION+=". On $stuck there is no way without a role change: until then a node of this name cannot be added (use another host name)"
-  if [ ${#STALE_DIRS[@]} -gt 0 ]; then fail stale_copy_folder "replication data of an earlier node with the same name remains: $what"
-  else fail stale_apply_info "an earlier attempt to add a node with this name left its applied position (db_ha_apply_info): $what"
+  JOB[old_records]=$recs
+  log "an earlier node of the same name left on the nodes: $recs"
+  if [ -n "$busy" ]; then
+    STALE_ACTION="On each node named, heartbeat still runs the replication of the earlier node: stop it as the manual's steps for removing a slave say: cubrid heartbeat repl stop <that node> on the node while the node is still in its ha_node_list (repl stop refuses a node that is no longer listed there: if it was taken out already, put it back first), then take it out of ha_node_list and run cubrid heartbeat reload. Then run again; this job removes the folders and applied positions that are left"
+    fail old_records_in_use "replication of an earlier node with the same name still runs on its log copy folder: $busy ($(one_line "$(printf '%s\n' "${OLDREC_PROCS[@]}" | awk -F'\t' '{ split($2, a, " "); printf "%s: pid %s", $1, a[2]; $1 = ""; sub(/^[ \t]*[^ ]+ [^ ]+ /, "", $0); print " " $0 }')" | cut -c1-400))"
+    return 1
   fi
-  return 1
+  return 0
 }
 
 # node_login_check <host>: the shell first, then $CUBRID, then the node script (missing, other version, changed,
@@ -1328,7 +1348,12 @@ action_for() {
     master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
     confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
-    stale_apply_info|stale_copy_folder) echo "${STALE_ACTION:-An earlier attempt to add a node with this name left its replication records}" ;;
+    old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
+    confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
+    dba_password_needed) echo "Give the dba password of each database in the plan's dba_password_needed (an empty one when dba has none)" ;;
+    dba_login_failed) echo "Check the dba password of that database (nothing was removed; the job does not try again)" ;;
+    old_records_failed) echo "See the message: on that node remove what is left by hand (the folder, then DELETE FROM the apply info table WHERE copied_log_path = the path, with csql --sysadm, on a slave or replica with --write-on-standby too), then run again" ;;
+    no_pty_tool) echo "Install the script command (util-linux) on this server: csql asks for the dba password only on a terminal, and script gives it one" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
@@ -2627,6 +2652,12 @@ build_steps() {
   for h in "${NEW_HOST[@]}"; do step_add S2 node_check "Check a new node" "$h" ""; done
   step_add S3 preflight "Try the backup folder" "$L" ""
   for h in "${NEW_HOST[@]}"; do step_add S3 preflight "Try a transfer and the folders the restore writes" "$h" ""; done
+  # what an earlier node of the same name left (found by the checks above): before anything changes, and before the
+  # backup so that the master's row does not go to the new node with it
+  if [ ${#OLDREC[@]} -gt 0 ]; then
+    step_add R3 old_records_check "Earlier node of the same name: check the dba logins and that its replication does not run" "" ""
+    for h in $(oldrec_nodes); do step_add R3 old_records_remove "Earlier node of the same name: remove its log copy folder, then its applied position" "$h" ""; done
+  fi
   if [ "$LOCAL_STATE" = single ]; then
     step_add S4 convert_stop "Promote to HA master: stop the running databases (service stops)" "$L" ""
     step_add S5 convert_config "Promote to HA master: write the HA settings" "$L" ""
@@ -2679,6 +2710,141 @@ build_steps() {
   for h in "${marks[@]}"; do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
 }
 
+# ------------------------------------------------ R3 what an earlier node of the same name left
+
+oldrec_nodes() {   # the nodes with OLDREC entries in the order they were checked (this server last), each once
+  local e h seen=" "
+  for e in "${OLDREC[@]}"; do h=${e%%$'\t'*}; [[ $seen == *" $h "* ]] || { seen+="$h "; echo "$h"; }; done
+}
+oldrec_role() { local e; for e in "${OLDREC[@]}"; do [ "${e%%$'\t'*}" = "$1" ] && { e=${e#*$'\t'}; echo "${e%%$'\t'*}"; return; }; done; }
+oldrec_in_list() {   # oldrec_in_list <host> <db>: "'path','path'" of the rows OLDREC has there
+  local e h role db x dir there rowp procs l=""
+  for e in "${OLDREC[@]}"; do
+    IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+    [ "$h" = "$1" ] && [ "$db" = "$2" ] && [ -n "$rowp" ] && l+="${l:+,}'$rowp'"
+  done
+  printf '%s' "$l"
+}
+dba_pw_wipe() { local k; for k in "${!DBA_PW[@]}"; do DBA_PW[$k]=""; done; DBA_PW=(); }
+
+# tty_csql <host> <db> <role> <sql>: csql on this server as dba against <db>@<host>: --sysadm, and --write-on-standby
+# on a slave or replica (the manual's way to delete an applied position there). csql asks for the password only on a
+# terminal (csql.c: interactive when stdin is a tty), so it runs under a pseudo terminal that script(1) opens. The
+# password is typed once the prompt is there (getpass flushes what came before it), with echo off; it is never an
+# argument, an environment variable or a file, and the prompt is not kept in the output. dba without a password
+# gets no prompt. OUT: csql's output; RC 0 when csql ended, 1 not run or killed at a second prompt, 2 time out
+TTY_CSQL_DIR=""
+tty_csql() {
+  local h=$1 db=$2 role=$3 sql=$4 fl="--sysadm" cmd c out="" asked=0 end rfd wfd pid
+  case $role in master|single) ;; *) fl="--sysadm --write-on-standby" ;; esac
+  # csql writes ./csql.err: a folder of the job's own
+  TTY_CSQL_DIR="$JOB_DIR/csql"; mkdir -p "$TTY_CSQL_DIR" && chmod 700 "$TTY_CSQL_DIR"
+  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") && stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u dba -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
+  coproc TTYC { SHELL=/bin/sh exec script -qec "$cmd" /dev/null 2>&1; }
+  pid=$TTYC_PID
+  # copies of the pipe ends: bash closes the coprocess's own when it reaps it, before the last output was read
+  exec {rfd}<&"${TTYC[0]}" {wfd}>&"${TTYC[1]}"
+  end=$((SECONDS + 120)); RC=0
+  while :; do
+    if IFS= read -r -N 1 -t 2 c <&"$rfd"; then out+=$c
+    elif [ $? -le 128 ]; then break   # the end of its output
+    fi
+    if [ $asked = 0 ] && [[ $out == *"Enter Password"* ]]; then
+      if [ -z "${DBA_PW[$db]+x}" ]; then out="csql asked for the dba password of $db, and none was given"; RC=1; break; fi
+      printf '%s\n' "${DBA_PW[$db]}" >&"$wfd"
+      asked=1 out=""
+    elif [ $asked = 1 ] && [[ $out == *"Enter Password"* ]]; then
+      out="csql asked for the password again"; RC=1; break
+    fi
+    [ $SECONDS -ge $end ] && { RC=2; out="no end in 120 s: ${out: -300}"; break; }
+  done
+  kill "$pid" 2>/dev/null
+  exec {rfd}<&- {wfd}>&-
+  wait "$pid" 2>/dev/null
+  OUT=${out//$'\r'/}
+  [ $RC = 0 ]
+}
+# csql_error <output>: its ERROR lines (the reason of a refused login or a failed statement), one line
+csql_error() { one_line "$(printf '%s\n' "$1" | grep -E '^ERROR|rror|assword' | grep -v '^Time:' | head -3)" | cut -c1-300; }
+
+# old_records_check: every database with an applied position to delete is logged in to first on each node (a wrong
+# password stops here, before anything is removed), and the rows are kept in the job folder (old_records_removed)
+# as they are. The table: _db_ha_apply_info where it exists (the engine's own name from 11.5), else db_ha_apply_info
+# (asked, not taken from the version). No copylogdb or applylogdb may run on a folder to remove (checked again)
+declare -A OR_TBL=()
+st_old_records_check() {
+  local h db l role ln rows n=0
+  [ ${#OLDREC_DBS[@]} -eq 0 ] || command -v script >/dev/null 2>&1 || { fail no_pty_tool "this server has no script command (util-linux): csql cannot be given the dba password"; return 1; }
+  : > "$JOB_DIR/old_records_removed" && chmod 600 "$JOB_DIR/old_records_removed"
+  for h in $(oldrec_nodes); do
+    role=$(oldrec_role "$h")
+    local p=() e x dir there rowp procs hh rr dd
+    for e in "${OLDREC[@]}"; do IFS=$'\t' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
+    on_node "$h" 60 0 old_copies check "${p[@]}" || { fail old_records_failed "$h: cannot check the log copy folders: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+    if printf '%s\n' "$OUT" | grep -q '^PROC '; then
+      fail old_records_in_use "$h: replication of the earlier node still runs on its log copy folder: $(one_line "$(printf '%s\n' "$OUT" | grep '^PROC ' | cut -c6-)" | cut -c1-300)"; return 1
+    fi
+    for db in "${D[@]}"; do
+      l=$(oldrec_in_list "$h" "$db"); [ -n "$l" ] || continue
+      tty_csql "$h" "$db" "$role" "select 'LOGIN' from db_root; select 'ROW', t.* from db_ha_apply_info t where t.copied_log_path in ($l); select 'NEWTBL', count(*) from _db_ha_apply_info where 1 = 0"
+      if [ "$RC" = 2 ]; then fail old_records_failed "$h: csql on $db did not end: $(one_line "$OUT" | cut -c1-200)"; return 1; fi
+      if ! printf '%s\n' "$OUT" | grep -q '^LOGIN$'; then
+        fail dba_login_failed "$h: the dba login to $db failed: $(csql_error "$OUT")"; return 1
+      fi
+      if printf '%s\n' "$OUT" | grep -q $'^NEWTBL\t'; then OR_TBL[$h/$db]=_db_ha_apply_info
+      elif [[ $OUT == *'Unknown class'*'_db_ha_apply_info'* ]]; then OR_TBL[$h/$db]=db_ha_apply_info
+      else fail old_records_failed "$h: cannot tell the apply info table of $db: $(csql_error "$OUT")"; return 1
+      fi
+      rows=$(printf '%s\n' "$OUT" | grep -c $'^ROW\t')
+      n=$((n + rows))
+      { printf '%s\n' "$OUT" | grep -m1 $'^.ROW.\t' | sed "s|^|HEAD\t$h\t$db\t|"
+        printf '%s\n' "$OUT" | grep $'^ROW\t' | sed "s|^ROW|ROW\t$h\t$db|"; } >> "$JOB_DIR/old_records_removed"
+      log "$h: dba login to $db ok (${OR_TBL[$h/$db]}), $rows applied position(s) of the earlier node to delete"
+    done
+  done
+  JOB[old_records_tables]=$(for k in "${!OR_TBL[@]}"; do printf '%s=%s;' "$k" "${OR_TBL[$k]}"; done)
+  job_write
+  return 0
+}
+
+# old_records_remove <host>: the manual's order for that node: replication of the earlier node is not running (the
+# node action refuses otherwise), its log copy folders are removed, then its applied positions are deleted and
+# counted again (none may be left). Nothing of it is put back by a rollback: the rows and folders only stop
+# replication of a node of that name (the rows as they were are in old_records_removed)
+st_old_records_remove() {
+  local h=$1 role db l t ln e hh rr dd x dir there rowp procs p=() before left res=""
+  role=$(oldrec_role "$h")
+  for e in "${OLDREC[@]}"; do IFS=$'\t' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
+  on_node "$h" 120 0 old_copies remove "${p[@]}"
+  local rm_rc=$RC
+  while IFS= read -r ln; do
+    case $ln in
+      "REMOVED "*) printf 'FOLDER\t%s\t%s\n' "$h" "${ln#REMOVED }" >> "$JOB_DIR/old_records_removed"; log "$h: removed the folder ${ln#REMOVED }" ;;
+      "NONE "*) log "$h: no folder ${ln#NONE }" ;;
+    esac
+  done <<< "$OUT"
+  if [ "$rm_rc" -ne 0 ]; then fail old_records_failed "$h: the log copy folders were not all removed: $(one_line "$(printf '%s\n' "$OUT" | grep -E '^(RUNNING|FAILED) ')" | cut -c1-300)"; return 1; fi
+  res="$h:folder::$(printf '%s\n' "$OUT" | grep -c '^REMOVED ');"
+  for db in "${D[@]}"; do
+    l=$(oldrec_in_list "$h" "$db"); [ -n "$l" ] || continue
+    t=${OR_TBL[$h/$db]:-}
+    [ -n "$t" ] || { fail old_records_failed "$h: the apply info table of $db was not checked"; return 1; }
+    tty_csql "$h" "$db" "$role" "select 'BEFORE', count(*) from $t where copied_log_path in ($l); delete from $t where copied_log_path in ($l); select 'LEFT', count(*) from $t where copied_log_path in ($l)"
+    before=$(printf '%s\n' "$OUT" | awk -F'\t' '$1 == "BEFORE" { print $2 }')
+    left=$(printf '%s\n' "$OUT" | awk -F'\t' '$1 == "LEFT" { print $2 }')
+    if [ "$RC" != 0 ] || [ -z "$before" ] || [ "$left" != 0 ]; then
+      fail old_records_failed "$h: the applied positions of $db were not deleted (before ${before:-?}, left ${left:-?}): $(csql_error "$OUT")"; return 1
+    fi
+    res+="$h:row:$db:$before;"
+    log "$h: deleted $before applied position(s) of the earlier node from $t in $db"
+  done
+  JOB[old_records_result]+=$res
+  job_write
+  # the last node: the passwords are not needed any more
+  [ "$h" = "$(oldrec_nodes | tail -1)" ] && dba_pw_wipe
+  return 0
+}
+
 run_step() {   # run_step <index>
   local i=$1 id=${S_ID[$1]} h=${S_NODE[$1]} db=${S_DB[$1]} no=$(( $1 + 1 )) role=""
   local k
@@ -2715,6 +2881,8 @@ run_step() {   # run_step <index>
     apply_mark) st_apply_mark "$no" "$h" ;;
     verify_existing) st_verify_existing ;;
     cleanup) st_cleanup ;;
+    old_records_check) st_old_records_check ;;
+    old_records_remove) st_old_records_remove "$h" ;;
     *) fail internal "unknown step $id" ;;
   esac
 }
@@ -3016,6 +3184,21 @@ auto_rollback_json() {
   printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s}]}' \
     "$([ "$AUTO_ROLLBACK" = 1 ] && echo true || echo false)" "$grp" "$(json_str "$why")" "$(json_str "$AR_STALLED_WHY")" "$(json_str "$AR_BLOCKED_WHY")"
 }
+# old_records_json: [{node, role, db, host, folder, folder_exists, copied_log_path, row}] of the plan: what an earlier
+# node of a name being added left on each node (host: that name; row: an applied position to delete, its path)
+old_records_json() {
+  local e h role db x dir there rowp procs first=1
+  printf '['
+  for e in "${OLDREC[@]}"; do
+    IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+    [ $first = 1 ] || printf ','; first=0
+    printf '{"node":%s,"role":%s,"db":%s,"host":%s,"folder":%s,"folder_exists":%s,"copied_log_path":%s,"row":%s,"replication_running":%s}' \
+      "$(json_str "$h")" "$(json_str "$role")" "$(json_str "$db")" "$(json_str "$x")" "$(json_str "$dir")" \
+      "$([ "$there" = 1 ] && echo true || echo false)" "$(json_str "$rowp")" "$([ -n "$rowp" ] && echo true || echo false)" \
+      "$([ "$procs" != 0 ] && echo true || echo false)"
+  done
+  printf ']'
+}
 # stale_locks_json: [{node, holder_host, uuid, task, status}] of the plan
 stale_locks_json() {
   local x f=() first=1
@@ -3074,8 +3257,10 @@ write_plan() {
     fi
     for h in "${NEW_HOST[@]}"; do [ -n "${N_OTHERS_UP[$h]// /}" ] && [ "$START_HA" = 1 ] && { conf+=("confirm_new_node_db_restart"); break; }; done
     [ "$FULL_RESTART" = 1 ] && conf+=("confirm_full_restart")
+    [ ${#OLDREC[@]} -gt 0 ] && conf+=("confirm_old_records_removal")
     read -ra sc <<< "$(stale_confirms)"; conf+=("${sc[@]}")
     printf '"confirm_required":%s,"stale_locks":%s,' "$(json_arr "${conf[@]}")" "$(stale_locks_json)"
+    printf '"old_records":%s,"dba_password_needed":%s,' "$(old_records_json)" "$(json_arr "${OLDREC_DBS[@]}")"
     printf '"new_node_databases":['
     first=1
     for h in "${NEW_HOST[@]}"; do
@@ -3431,6 +3616,12 @@ rb_result() {
     [ -n "$RB_HA_WARN_NODES" ] && a="Every change was undone. HA does not run on $RB_HA_WARN_NODES, which this job did not stop or restart: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start"
     [ -n "$RB_HA_WARN_TOUCHED" ] && a="${a:-Every change was undone.}${a:+.} HA does not run on $RB_HA_WARN_TOUCHED, where it did not fully run when the job started and the job stopped or restarted it: check there whether it should run (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start if so"
   fi
+  # what an earlier node of the same name left and this job removed: not put back (it only stopped replication of a
+  # node of that name); the rows as they were are in the job folder
+  if [ -n "${JOB[old_records_result]:-}" ]; then
+    JOB[old_records_restored]=no
+    a="${a:-Every change was undone.}${a:+.} The earlier node's log copy folders and applied positions that this job removed are not put back (they would only stop replication of a node of that name; the rows as they were are in old_records_removed in the job folder)"
+  fi
   RB_ACTION=$a
   return 0
 }
@@ -3513,7 +3704,7 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|auto_rollback|auto_rollback_result|auto_rollback_note) JOB[${kvl%%=*}]=${kvl#*=} ;;
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|auto_rollback|auto_rollback_result|auto_rollback_note|old_records|old_records_tables|old_records_result) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
   # the job as it was: put back if the rollback fails before it undoes anything (rb_not_started)
@@ -3700,8 +3891,9 @@ else
 name_check
 archive_check
 fr_decide
-if [ "$FULL_RESTART" = 1 ]; then
-  # the step list with the full restart; the checks done so far keep their states (the same first steps)
+if [ "$FULL_RESTART" = 1 ] || [ ${#OLDREC[@]} -gt 0 ]; then
+  # the step list with the full restart and the removal of an earlier node's records; the checks done so far keep
+  # their states (the same first steps)
   ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
   build_steps
   for i in "${!ki[@]}"; do
@@ -3739,6 +3931,30 @@ if [ "$FULL_RESTART" = 1 ] && [ "$CONFIRM_FULL" != 1 ]; then
   JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, the new nodes, then the others)"
   JOB[error_action]=$(action_for confirm_full_restart)
   finish fail
+fi
+
+# an earlier node of the same name left records: removed only when confirmed, with the dba password of each database
+# that has an applied position to delete (asked before anything changes)
+if [ ${#OLDREC[@]} -gt 0 ]; then
+  if [ "$CONFIRM_OLDREC" != 1 ]; then
+    JOB[error]=confirm_old_records_removal
+    what=""
+    for e in "${OLDREC[@]}"; do
+      IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+      w=""; [ "$there" = 1 ] && w="folder $dir"; [ -n "$rowp" ] && w+="${w:+, }applied position of $rowp in $db"
+      what+="${what:+; }$h ($role): $w"
+    done
+    JOB[message]="an earlier node of the same name left these; they are removed before the backup: $what"
+    JOB[error_action]=$(action_for confirm_old_records_removal); finish fail
+  fi
+  miss=""; for db in "${OLDREC_DBS[@]}"; do [ -n "${DBA_PW[$db]+x}" ] || miss+="${miss:+, }$db"; done
+  if [ -n "$miss" ]; then
+    JOB[error]=dba_password_needed; JOB[message]="the dba password of these databases is needed to delete the earlier node's applied positions: $miss"
+    JOB[error_action]=$(action_for dba_password_needed); finish fail
+  fi
+  [ ${#OLDREC_DBS[@]} -eq 0 ] || command -v script >/dev/null 2>&1 || { JOB[error]=no_pty_tool; JOB[message]="this server has no script command (util-linux): csql cannot be given the dba password"; JOB[error_action]=$(action_for no_pty_tool); finish fail; }
+else
+  dba_pw_wipe
 fi
 
 fi   # add mode

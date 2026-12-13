@@ -98,7 +98,8 @@ main() {
   trap ':' TERM INT HUP
   bash /dev/fd/3 "$@" &
   pid=$!
-  exec 3<&-
+  # 5: the dba passwords' pipe of a run (read by the script only)
+  exec 3<&- 5<&-
   # the handler makes wait return early: wait again until the script is gone
   while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
   mark_interrupted "$@"

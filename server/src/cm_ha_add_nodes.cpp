@@ -782,12 +782,12 @@ namespace
   struct spawn_opts
   {
     int in_fd, out_fd, err_fd;	/* -1: /dev/null */
-    int keep_fd, keep_fd2;	/* -1, or descriptors the program gets as 3 and 4 (4 only together with 3) */
+    int keep_fd, keep_fd2, keep_fd3;	/* -1, or descriptors the program gets as 3, 4 and 5 (each only with the one before) */
     bool detach_twice;		/* the program belongs to init, so the manager never has to reap it */
     const vector<string> *env;	/* NULL: the manager's environment */
     pid_t *detached;		/* detach_twice: the program's pid, or -1 when it could not be forked */
     int *exec_error;		/* detach_twice: 0 when the program started, else the errno of why not */
-    spawn_opts () : in_fd (-1), out_fd (-1), err_fd (-1), keep_fd (-1), keep_fd2 (-1), detach_twice (false), env (NULL),
+    spawn_opts () : in_fd (-1), out_fd (-1), err_fd (-1), keep_fd (-1), keep_fd2 (-1), keep_fd3 (-1), detach_twice (false), env (NULL),
       detached (NULL), exec_error (NULL)
     {
     }
@@ -885,10 +885,10 @@ namespace
 	  }
       }
     /* the sources go above the numbers they are copied to, so no copy overwrites a source */
-    int src[5] = { o.in_fd, o.out_fd, o.err_fd, o.keep_fd, o.keep_fd2 };
+    int src[6] = { o.in_fd, o.out_fd, o.err_fd, o.keep_fd, o.keep_fd2, o.keep_fd3 };
     int dn = fcntl (devnull, F_DUPFD, 10);
     int status_fd = sp[1] >= 0 ? fcntl (sp[1], F_DUPFD_CLOEXEC, 10) : -1;
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)
       {
 	if (src[i] >= 0)
 	  {
@@ -908,6 +908,11 @@ namespace
 	  {
 	    dup2 (src[4], 4);
 	    first = 5;
+	    if (src[5] >= 0)
+	      {
+		dup2 (src[5], 5);
+		first = 6;
+	      }
 	  }
       }
     for (long fd = first; fd < maxfd; fd++)
@@ -2884,7 +2889,10 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
  *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no),
- *	     repl_verify_sec (30..99999), auto_rollback (yes|no, default no)
+ *	     repl_verify_sec (30..99999), auto_rollback (yes|no, default no),
+ *	     confirm_old_records_removal (yes: remove what an earlier node of a name being added left, the plan's
+ *	     old_records) with dba_passwords[] ({db, password}, run only: the databases of the plan's
+ *	     dba_password_needed; given to the script once through a pipe, never in its arguments or a file)
  * rollback/cleanup: uuid of the earlier job + the nodes' passwords (new_nodes / existing_nodes as before)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
@@ -3290,6 +3298,10 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	{
 	  args.push_back ("--restart-later");
 	}
+      if (req_str (request, "confirm_old_records_removal") == "yes")
+	{
+	  args.push_back ("--confirm-old-records-removal");
+	}
       string idle = req_str (request, "master_active_idle_sec");
       if (!idle.empty ())
 	{
@@ -3654,6 +3666,42 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       std::ofstream pk ((dir + "/pk_check").c_str ());
       pk << lines;
     }
+  /* the dba passwords of a run (only to delete what an earlier node of the same name left): "<db> NUL <password> NUL"
+     pairs, written once into a pipe that the script reads as its descriptor 5 when it starts. Never in an argument,
+     the environment or a file; wiped here in every case */
+  struct wiped_string
+  {
+    string v;
+    ~wiped_string ()
+    {
+      wipe (v);
+    }
+  } dba_pw;
+  if (action == "run" && request["dba_passwords"].isArray ())
+    {
+      dba_pw.v.reserve (32768);	/* no growth while passwords are in it (the old block is not wiped) */
+      Json::Value &acc = request["dba_passwords"];
+      for (Json::UInt i = 0; i < acc.size (); i++)
+	{
+	  Json::Value &a = acc[i];
+	  if (!a.isObject ())
+	    {
+	      continue;
+	    }
+	  string db = req_str (a, "db"), pw;
+	  if (a["password"].isString ())
+	    {
+	      pw = a["password"].asString ();
+	      a["password"] = "";
+	    }
+	  if (valid_name (db) && pw.find ('\0') == string::npos && dba_pw.v.size () + db.size () + pw.size () < 32768)
+	    {
+	      dba_pw.v.append (db).push_back ('\0');
+	      dba_pw.v.append (pw).push_back ('\0');
+	    }
+	  wipe (pw);
+	}
+    }
   bool fresh = action == "plan" || action == "run";
   if (!fresh)
     {
@@ -3701,17 +3749,44 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     "--ssh-config", ls.cfg, "--node-script-sha256", HA_NODE_SHA256
   };
   argv.insert (argv.end (), args.begin (), args.end ());
+  int pw_pipe[2] = { -1, -1 };
+  if (!dba_pw.v.empty () && pipe2 (pw_pipe, O_CLOEXEC) == 0)
+    {
+      /* the whole of it fits in the pipe (under 32 KiB): written and closed before the script starts */
+      size_t off = 0;
+      while (off < dba_pw.v.size ())
+	{
+	  ssize_t w = write (pw_pipe[1], dba_pw.v.data () + off, dba_pw.v.size () - off);
+	  if (w <= 0)
+	    {
+	      break;
+	    }
+	  off += (size_t) w;
+	}
+      close_fd (&pw_pipe[1]);
+      if (off == dba_pw.v.size ())
+	{
+	  argv.push_back ("--dba-passwords-fd5");
+	}
+      else
+	{
+	  close_fd (&pw_pipe[0]);
+	}
+    }
+  wipe (dba_pw.v);
   pid_t watcher = -1;
   int exec_error = 0;
   spawn_opts so;
   so.keep_fd = script_fd;
   so.keep_fd2 = watch_fd;
+  so.keep_fd3 = pw_pipe[0];
   so.detach_twice = true;
   so.detached = &watcher;
   so.exec_error = &exec_error;
   pid_t pid = spawn (argv, so);
   close_fd (&script_fd);
   close_fd (&watch_fd);
+  close_fd (&pw_pipe[0]);
   int st = 0;
   bool spawned = pid > 0 && child_ended (pid, &st, true) != 0 && watcher > 0 && exec_error == 0;
   string watcher_start = spawned ? proc_start (watcher) : "";
@@ -4031,25 +4106,44 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["auto_rollback_note"] = job["auto_rollback_note"];
   /* a rollback that undid everything: rolled_back, or rolled_back_with_warnings (HA not checked on a node where it
      did not fully run when the job started, or not running on a node the job did not stop or restart) */
-  /* stale_copy_folder / stale_apply_info: every record of an earlier node of the same name, node by node. A row can
-     be deleted only where the database takes writes (master, or single without HA); a slave or replica refuses */
-  Json::Value stale (Json::arrayValue);
-  for (const string &r : split (job["stale_records"], ';'))
+  /* what an earlier node of a name being added left on the nodes (the plan's old_records), what the run removed
+     (old_records_removed: per node its folders, per node and database its deleted applied positions), and after a
+     rollback old_records_restored "no": none of it is put back */
+  Json::Value olds (Json::arrayValue), removed (Json::arrayValue);
+  for (const string &r : split (job["old_records"], ';'))
     {
       vector<string> f = split (r, ':');
-      if (f.size () == 5 && !f[0].empty ())
+      if (f.size () == 8 && !f[0].empty ())
 	{
 	  Json::Value e;
 	  e["node"] = f[0];
 	  e["role"] = f[1];
-	  e["kind"] = f[2];
-	  e["db"] = f[3];
-	  e["path"] = f[4];
-	  e["deletable"] = f[2] != "row" || f[1] == "master" || f[1] == "single";
-	  stale.append (e);
+	  e["db"] = f[2];
+	  e["host"] = f[3];
+	  e["folder"] = f[4];
+	  e["folder_exists"] = f[5] == "1";
+	  e["copied_log_path"] = f[6];
+	  e["row"] = !f[6].empty ();
+	  e["replication_running"] = f[7] != "0";
+	  olds.append (e);
 	}
     }
-  response["stale_records"] = stale;
+  for (const string &r : split (job["old_records_result"], ';'))
+    {
+      vector<string> f = split (r, ':');
+      if (f.size () == 4 && !f[0].empty ())
+	{
+	  Json::Value e;
+	  e["node"] = f[0];
+	  e["kind"] = f[1];
+	  e["db"] = f[2];
+	  e["count"] = atoi (f[3].c_str ());
+	  removed.append (e);
+	}
+    }
+  response["old_records"] = olds;
+  response["old_records_removed"] = removed;
+  response["old_records_restored"] = job["old_records_restored"];
   /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {

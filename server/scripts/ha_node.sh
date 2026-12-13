@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261211.2
+SCRIPT_VERSION=5.0.0-20261213.1
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -825,6 +825,48 @@ node_hb_status() {
 }
 
 node_exists() { local p; for p in "$@"; do [ -e "$p" ] && echo "EXISTS $p" || echo "MISSING $p"; done; }
+# old_copies check|remove <path>... : the log copy folders an earlier node of a name being added left on this node
+# (<copy base>/<db>_<node>, see is_old_copy_path). check: "OLD <path> <folder 0|1> <copy log <db>_lgat 0|1> <processes>"
+# and "PROC <path> <pid> <command line>" for each copylogdb or applylogdb that runs on it (-L names the folder or its
+# real path). remove: nothing is removed while such a process runs (rc 1); else "REMOVED <path> <files in it>" or
+# "NONE <path>". The manual's order: replication stopped (no process), then the folder, then the applied position
+old_copy_procs() {   # old_copy_procs <path>: "<pid> <command line>" of the processes that copy into or apply from it
+  local f c r a=() i
+  r=$(readlink -m "$1")
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *" copylogdb "*|*" applylogdb "*) ;; *) continue ;; esac
+    read -ra a <<< "$c"
+    for (( i = 0; i + 1 < ${#a[@]}; i++ )); do
+      if [ "${a[$i]}" = -L ] && { [ "${a[$((i + 1))]}" = "$1" ] || [ "$(readlink -m "${a[$((i + 1))]}")" = "$r" ]; }; then
+        echo "${f#/proc/} $c"; break
+      fi
+    done
+  done
+}
+node_old_copies() {
+  local op=$1 p pr n lg rc=0
+  shift
+  for p in "$@"; do
+    pr=$(old_copy_procs "$p")
+    n=0; [ -n "$pr" ] && n=$(printf '%s\n' "$pr" | wc -l)
+    if [ "$op" = check ]; then
+      lg=0; [ -f "$p/$(basename "$p" | sed 's/_[^_]*$//')_lgat" ] && lg=1
+      echo "OLD $p $([ -d "$p" ] && echo 1 || echo 0) $lg $n"
+      [ -n "$pr" ] && printf '%s\n' "$pr" | sed "s|^|PROC $p |"
+      continue
+    fi
+    if [ "$n" -gt 0 ]; then echo "RUNNING $p $(one_line "$pr" | cut -c1-300)"; rc=1; continue; fi
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      echo "REMOVED $p $(ls -A "$p" 2>/dev/null | tr '\n' ' ' | cut -c1-500)"
+      rm -rf -- "$p" || { echo "FAILED $p"; rc=1; }
+    else
+      echo "NONE $p"
+    fi
+  done
+  return $rc
+}
 # realpath <path>... : "REAL <path> <real path>" (links resolved; the part that does not exist yet stays as written)
 node_realpath() { local p; for p in "$@"; do echo "REAL $p $(readlink -m "$p")"; done; }
 
@@ -1034,6 +1076,15 @@ is_copy_dir() {   # <copy base>/<HA database>_<node of ha_node_list or ha_replic
   done
   return 1
 }
+# <copy base>/<db>_<node>: directly under this node's copy base, <db> a database of this node's databases.txt and <node>
+# a host name. An earlier node of that name may no longer be in the HA lists, so is_copy_dir does not cover it
+is_old_copy_path() {
+  local b n db
+  b=$(copy_base); [[ $1 == "$b"/* ]] || return 1
+  n=${1#"$b"/}; [[ $n == */* || $n != *_* ]] && return 1
+  db=${n%_*}
+  valid_name "${n##*_}" && valid_name "$db" && [ -n "$(db_field "$db" 2)" ]
+}
 paths_ok() { local p; for p in "$@"; do valid_path "$p" || return 1; done; }
 names_ok() { local n; for n in "$@"; do valid_name "$n" || return 1; done; }
 entries_ok() {   # <section> <key> <value> ...
@@ -1073,6 +1124,7 @@ allowed() {
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
     remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p"; } || return 1; done ;;
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
+    old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
     glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
       valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^ha_(add_nodes|apply_config)$ ]] || return 1
       [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
@@ -1135,6 +1187,7 @@ node_dispatch() {
     clear) node_clear "$@" ;;
     remove) node_remove "$@" ;;
     apply_rows) node_apply_rows "$@" ;;
+    old_copies) node_old_copies "$@" ;;
     glock) node_glock "$@" ;;
     job_state) node_job_state "$@" ;;
     rmdir_empty) rmdir "$1" 2>/dev/null; true ;;
