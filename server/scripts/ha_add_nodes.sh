@@ -303,6 +303,15 @@ run_bg() {   # run_bg <limit seconds> <interruptible 0|1> <command...> ; sets OU
   done
   wait "$pid"
   RC=$?
+  # a trapped signal (the cancel's TERM) ends wait early with 128+n while the command's own status is still to come:
+  # wait again for the command itself (not killed: TERM went to this shell only)
+  local r
+  while [ "$RC" -gt 128 ]; do
+    wait "$pid" 2>/dev/null; r=$?
+    [ "$r" = 127 ] && break   # no such child any more: RC stays
+    RC=$r
+    [ "$RC" -gt 128 ] && ! kill -0 "$pid" 2>/dev/null && break
+  done
   OUT=$(cat "$tmp")
   rm -f "$tmp"
   return $RC
@@ -473,6 +482,8 @@ undo_add() {   # undo_add <step no> <host> <kind> [args...] (no tabs in values)
 
 FAIL_CODE="" FAIL_MSG=""
 fail() { FAIL_CODE=$1; FAIL_MSG=$2; return 1; }
+# call_why: why the last on_node call gave no usable answer (its output, or the time limit that ended it)
+call_why() { if [ "$TIMED_OUT" = 1 ]; then printf 'no answer in time'; else one_line "$OUT" | cut -c1-200; fi; }
 # A command that did not answer in time: the long ones and the ones that start or stop CUBRID processes may still
 # be running on the node, so nothing is undone on top of them (rollback_blocked). The others (file and folder
 # edits, reads) finish at once on the node: no answer means the connection is gone, and the job rolls back.
@@ -580,7 +591,7 @@ st_precheck() {
       NODE_LIST=$(kv "$OUT" HA_NODE_LIST); REPLICA_LIST=$(kv "$OUT" HA_REPLICA_LIST); SYNC_MODE=$(kv "$OUT" HA_SYNC)
       read -ra D <<< "$(kv "$OUT" HA_DB_LIST | tr ',:' '  ')"
       [ ${#D[@]} -ge 1 ] || { fail precheck_failed "ha_db_list is empty"; return 1; }
-      on_node "$L" 120 0 mode "${D[@]}"
+      on_node "$L" 120 0 mode "${D[@]}" || { fail precheck_failed "cannot read the HA mode of ${D[*]} here: $(call_why)"; return 1; }
       if [[ $OUT == *" standby"* ]]; then LOCAL_STATE=slave; else LOCAL_STATE=master; fi
       for db in "${D[@]}"; do
         if [[ $LOCAL_STATE = master && $OUT != *"$db active"* ]]; then
@@ -602,7 +613,7 @@ st_precheck() {
   if [ "$LOCAL_STATE" = slave ] || [ "$LOCAL_STATE" = replica ]; then
     if [ "$LOCAL_STATE" = slave ]; then CASE_NO=5; else CASE_NO=6; fi
     SRC_STATE=$LOCAL_STATE
-    on_node "$L" 120 0 mode "${D[@]}"
+    on_node "$L" 120 0 mode "${D[@]}" || { fail precheck_failed "cannot read the HA mode of ${D[*]} here: $(call_why)"; return 1; }
     for db in "${D[@]}"; do
       [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$db is not running as standby here (the backup source): $(printf '%s\n' "$OUT" | grep "^$db ")"; return 1; }
     done
@@ -698,7 +709,7 @@ st_precheck() {
   # backup room here: the size of the databases' volumes
   local need=0 free sz
   for db in "${D[@]}"; do sz=$(du -sk "${DB_VOL[$db]}" 2>/dev/null | awk '{ print $1 * 1024 }'); DB_BYTES[$db]=${sz:-0}; need=$(( need + ${sz:-0} )); done
-  on_node "$L" 60 0 free "$BK_PATH"
+  on_node "$L" 60 0 free "$BK_PATH" || { fail precheck_failed "cannot read the free room of $BK_PATH: $(call_why)"; return 1; }
   free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
   JOB[backup_bytes]=$need
   # a closer estimate of each backup: the used data pages (the backup source is this server)
@@ -1224,7 +1235,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     local info=${NODE_INFO[$h]}
     [ "$(kv "$info" HA_NODE_LIST)" = "$NODE_LIST" ] || { fail precheck_failed "$h: ha_node_list is $(kv "$info" HA_NODE_LIST), this server has $NODE_LIST (they must be the same, in the same order)"; return 1; }
     [ "$(kv "$info" HA_REPLICA_LIST)" = "$REPLICA_LIST" ] || { fail precheck_failed "$h: ha_replica_list is $(kv "$info" HA_REPLICA_LIST), this server has $REPLICA_LIST"; return 1; }
-    on_node "$h" 120 0 mode "${D[@]}"
+    on_node "$h" 120 0 mode "${D[@]}" || { fail precheck_failed "$h: cannot read the HA mode of ${D[*]}: $(call_why)"; return 1; }
     for db in "${D[@]}"; do
       if [ "$h" = "$MASTER_HOST" ]; then
         [[ $OUT == *"$db active"* ]] || { fail master_not_active "$h: $db is not the active master ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
@@ -1381,7 +1392,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     # this server too, then one refusal with the findings of every node (the existing nodes were checked in S2)
     stale_copies "$L" "$LOCAL_STATE" || return 1
     stale_report || return 1
-    on_node "$L" 30 0 writable "$BK_PATH"
+    on_node "$L" 30 0 writable "$BK_PATH" || { fail precheck_failed "cannot check whether $BK_PATH is writable: $(call_why)"; return 1; }
     if [[ $OUT != OK* ]]; then
       read -r _ path anc <<< "$OUT"
       pf_note "$L" "$BK_PATH" not_writable "${anc:-$OUT} is not writable"
@@ -1403,7 +1414,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   for x in "$r" "${N_HOME[$h]}" $(for db in "${D[@]}"; do printf '%s %s ' "${NV[$h/$db]}" "${NLG[$h/$db]}"; done); do
     [[ " ${paths[*]} " == *" $x "* ]] || paths+=("$x")
   done
-  on_node "$h" 30 0 writable "${paths[@]}"
+  on_node "$h" 30 0 writable "${paths[@]}" || { fail precheck_failed "$h: cannot check the folders the restore writes: $(call_why)"; return 1; }
   local wout=$OUT
   while read -r st path anc; do
     [ "$st" = NO ] || continue
@@ -1437,6 +1448,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   rm -f "$tf"
   on_node "$h" 30 0 remove "$t"
   [ $made = 1 ] && on_node "$h" 30 0 rmdir_empty "$r"
+  [ "$prc" = 130 ] && { fail cancelled "cancelled during the test transfer to $h"; return 1; }
   if [ "$prc" -ne 0 ]; then
     pf_note "$h" "$t" transfer_failed "$(one_line "$pout")"
     fail transfer_failed "$h: a test transfer failed: $(one_line "$pout")"
@@ -2220,6 +2232,10 @@ ap_detect() {
   done
   for h in $L "${EX_HOST[@]}"; do
     on_node "$h" 180 0 apply_probe "${D[@]}" || { fail command_failed "$h: cannot read its settings and processes: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+    # cub_master runs there but did not tell its running lists: a comparison with nothing would find false changes
+    if [[ $OUT == *PROBE_FAILED* ]]; then
+      fail command_failed "$h: cannot read what its cub_master runs with: $(one_line "$(printf '%s\n' "$OUT" | sed -n 's/^PROBE_FAILED //p')" | cut -c1-200)"; return 1
+    fi
     out=$OUT
     declare -A fv=()
     while IFS= read -r line; do
@@ -2617,14 +2633,20 @@ st_verify_existing() {   # every existing node copies the new slaves' logs
   done
 }
 
-st_cleanup() {
-  local h
-  rm -rf "${BK_PATH:?}/$TAG"
+st_cleanup() {   # the backup files are not needed any more; what could not be removed is reported (backup_left),
+                 # the job itself has succeeded
+  local h left=""
+  rm -rf "${BK_PATH:?}/$TAG" || left+="$L:$BK_PATH/$TAG;"
+  [ -e "$BK_PATH/$TAG" ] && [[ $left != *"$L:"* ]] && left+="$L:$BK_PATH/$TAG;"
   rmdir "$BK_PATH" 2>/dev/null
   for h in "${NEW_HOST[@]}"; do
-    on_node "$h" 600 0 remove "$(rbk_root "$h")/$TAG"
+    on_node "$h" 600 0 remove "$(rbk_root "$h")/$TAG" || left+="$h:$(rbk_root "$h")/$TAG;"
     on_node "$h" 60 0 rmdir_empty "$(rbk_root "$h")"
   done
+  if [ -n "$left" ]; then
+    JOB[backup_left]=$left; job_write
+    log "the backup files could not all be removed (remove them by hand): $left"
+  fi
   return 0
 }
 
@@ -3541,7 +3563,11 @@ group_lock_free() {
   [ "$MODE" = apply ] && task=ha_apply_config
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
-    on_node "$h" 60 0 glock free "$L" "$UUID" "$task" || log "$h: the HA group lock could not be let go ($(one_line "$OUT" | cut -c1-200)); the next job lists it as stale"
+    if ! on_node "$h" 60 0 glock free "$L" "$UUID" "$task"; then
+      log "$h: the HA group lock could not be let go ($(one_line "$OUT" | cut -c1-200)); the next job lists it as stale"
+      # shown with the job's end: the next job on that node lists it in stale_locks (clear_stale_locks takes it)
+      [[ " ${JOB[lock_release_failed]:-} " == *" $h "* ]] || JOB[lock_release_failed]+="${JOB[lock_release_failed]:+ }$h"
+    fi
   done
   GL_TAKEN=()
 }
@@ -3557,7 +3583,13 @@ hold_lock() {
   local a
   if group_down; then
     JOB[group_down]=yes
-    a="The HA group is stopped (since $(date -d "@${JOB[full_down_at]}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${JOB[full_down_at]}")): roll this job back (action rollback) to start it again from the old master"
+    a="The HA group is stopped (since $(date -d "@${JOB[full_down_at]}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${JOB[full_down_at]}"))"
+    if is_abandoned "$MASTER_HOST"; then
+      # the undo that starts the group belongs to the old master: left out with it
+      a+=" and the old master $MASTER_HOST was left out of the rollback, so the rollback does not start the group: start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
+    else
+      a+=": roll this job back (action rollback) to start it again from the old master"
+    fi
   else
     a="This job keeps the HA lock until it is rolled back (action rollback): $1"
   fi
@@ -3848,7 +3880,9 @@ for i in "${!S_ID[@]}"; do
     [ -n "${S_NODE[$i]}" ] && nc_set "${S_NODE[$i]}" "$FAIL_CODE" "$FAIL_MSG"
     step_set "$i" failed "$FAIL_MSG"
     fill_fail "$i"
-    JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail
+    JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE")
+    [ "$FAIL_CODE" = cancelled ] && { JOB[error_action]="Cancelled during the checks: nothing on the nodes was changed"; finish cancelled; }
+    finish fail
   fi
 done
 if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
@@ -3985,6 +4019,8 @@ for i in "${!S_ID[@]}"; do
     fi
   elif [ "$TIMED_OUT" = 1 ]; then
     if may_still_run "${LAST_ACTION#* }"; then FAIL_CODE=no_response; FAIL_MSG="no answer in time: $FAIL_MSG"
+      # as for a broken connection: a later rollback checks first that the command no longer runs there
+      JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
     else FAIL_CODE=no_answer; FAIL_MSG="no answer in time from ${LAST_ACTION%% *} (${LAST_ACTION#* }), taken as a lost connection: $FAIL_MSG"
     fi
   elif [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; then
@@ -4040,6 +4076,10 @@ if [ $rb = 0 ]; then
   if ! rb_check_ha; then
     JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly JOB[auto_rollback_result]=rollback_failed
     JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
+    # as a rollback by hand in the same case (rollback_incomplete): the lock stays until HA runs again there and
+    # the job is rolled back once more (the error stays the run's own cause)
+    JOB[error_action]="Every change was undone automatically, but HA does not run on ${RB_HA_NODES:-$RB_FAIL_NODE}: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start, then roll this job back (it only checks HA again and lets the lock go)"
+    [ "${JOB[lock_held]:-}" = yes ] || hold_lock "HA has to run again on ${RB_HA_NODES:-$RB_FAIL_NODE} first"
     finish rollback_failed
   fi
   rm -f "$JOB_DIR/restart_pending"

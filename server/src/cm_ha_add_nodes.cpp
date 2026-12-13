@@ -3043,6 +3043,11 @@ ha_jobs (Json::Value &response)
   Json::Value list (Json::arrayValue);
   string root = jobs_root ();
   DIR *dp = opendir (root.c_str ());
+  if (dp == NULL && errno != ENOENT)
+    {
+      /* not an empty list: the jobs (and the locks they hold) cannot be seen */
+      return fail_resp (response, "cannot read " + root + ": " + strerror (errno));
+    }
   struct dirent *e;
   while (dp != NULL && (e = readdir (dp)) != NULL)
     {
@@ -4144,6 +4149,10 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["old_records"] = olds;
   response["old_records_removed"] = removed;
   response["old_records_restored"] = job["old_records_restored"];
+  /* what the job could not tidy up at its end: the HA group lock line on these nodes (the next job lists it as
+     stale), and the backup files ("host:path;", remove by hand) */
+  response["lock_release_failed"] = job["lock_release_failed"];
+  response["backup_left"] = job["backup_left"];
   /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {
@@ -4288,7 +4297,13 @@ ext_ha_add_nodes_cancel (Json::Value &request, Json::Value &response)
     }
   if (access ((dir + "/cancel").c_str (), F_OK) != 0)
     {
-      kill (pid, SIGTERM);
+      if (kill (pid, SIGTERM) != 0)
+	{
+	  /* it ended in between (ESRCH), or the signal was refused: nothing was cancelled */
+	  int e = errno;
+	  response["error"] = e == ESRCH ? "job_not_running" : "cancel_failed";
+	  return fail_resp (response, string ("the cancel could not be sent to the job: ") + strerror (e));
+	}
       std::ofstream out ((dir + "/cancel").c_str ());
       out << time (NULL) << "\n";
     }

@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261213.1
+SCRIPT_VERSION=5.0.0-20261213.2
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -655,13 +655,19 @@ node_apply_probe() {
     case " $c" in " cub_master "*|*"/cub_master "*) p=${f#/proc/}; break ;; esac
   done
   if [ -n "$p" ]; then echo "MASTER_START=$(stat -c %Y "/proc/$p" 2>/dev/null || echo 0)"; else echo "MASTER_START=0"; fi
-  timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>/dev/null | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority \([0-9]*\), state \([a-z_-]*\)).*/RUN_NODE \1 \2 \3/p'
+  # the running lists come from cub_master: when it runs and does not answer, the job must not compare with nothing
+  local hs hrc
+  hs=$(timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>/dev/null); hrc=$?
+  [ -n "$p" ] && [ $hrc = 124 ] && echo "PROBE_FAILED cubrid heartbeat status did not answer in 30 s"
+  printf '%s\n' "$hs" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority \([0-9]*\), state \([a-z_-]*\)).*/RUN_NODE \1 \2 \3/p'
   # 11.4: " HA-Ping Host Info (PING check enabled)" then "   <host>  <result>"; develop: a table with a "hostname" head
   # and rules of = and -; TCP ping hosts: "<host> <port> <result>"
   # RUN_PING: ICMP ping hosts only. The TCP list ("HA TCP Ping Host Info", 11.4 "HA-Ping Host/Port Info (TCP PING
   # check ...)") is not read: its line form differs
   # between versions, so ha_tcp_ping_hosts is found only from the editor's keys or the file's time
-  timeout 30 cub_commdb -p </dev/null 2>/dev/null | awk '/Ping Host/ && /TCP/ { on=0; tcp=1; next } /Ping Host/ { on=1; next }
+  hs=$(timeout 30 cub_commdb -p </dev/null 2>/dev/null); hrc=$?
+  [ -n "$p" ] && [ $hrc != 0 ] && echo "PROBE_FAILED cub_commdb -p (the ping hosts of cub_master) ended with $hrc"
+  printf '%s\n' "$hs" | awk '/Ping Host/ && /TCP/ { on=0; tcp=1; next } /Ping Host/ { on=1; next }
     on && NF >= 2 && $1 != "hostname" && $1 !~ /^[-=*]/ { print "RUN_PING " $1 } END { if (tcp) print "RUN_TCP_PING_LISTED" }'
   for f in /proc/[0-9]*; do
     [ -O "$f" ] || continue
