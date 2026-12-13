@@ -3975,6 +3975,14 @@ for i in "${!S_ID[@]}"; do
     continue
   fi
   if [ "$FAIL_CODE" = master_changed ]; then :
+  elif [ "$FAIL_CODE" = master_start_stalled ]; then
+    # the step's own finding: the old master did not become active (a status call without an answer counts as no
+    # change). The code stays, so nothing is undone automatically (that would start the other nodes first); a last
+    # call that got no answer is told in the message
+    if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
+      why="got no answer"; [ "$TIMED_OUT" = 1 ] && why="got no answer in time"; [ "$CONN_LOST" = 1 ] && why="got no answer (the connection broke)"
+      FAIL_MSG+="; the last call to ${LAST_ACTION%% *} (${LAST_ACTION#* }) $why"
+    fi
   elif [ "$TIMED_OUT" = 1 ]; then
     if may_still_run "${LAST_ACTION#* }"; then FAIL_CODE=no_response; FAIL_MSG="no answer in time: $FAIL_MSG"
     else FAIL_CODE=no_answer; FAIL_MSG="no answer in time from ${LAST_ACTION%% *} (${LAST_ACTION#* }), taken as a lost connection: $FAIL_MSG"
