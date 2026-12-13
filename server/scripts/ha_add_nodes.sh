@@ -1097,7 +1097,8 @@ stale_copies() {
     for x in "${NEW_SLAVES[@]}"; do
       ln="${N_COPYBASE[$h]}/${db}_$x"
       [ "${d_there[$ln]:-0}" = 1 ] || [ -n "${d_row[$ln]:-}" ] || [ "${d_procs[$ln]:-0}" != 0 ] || continue
-      OLDREC+=("$h"$'\t'"$role"$'\t'"$db"$'\t'"$x"$'\t'"$ln"$'\t'"${d_there[$ln]:-0}"$'\t'"${d_row[$ln]:-}"$'\t'"${d_procs[$ln]:-0}")
+      # fields joined by US (0x1f): not a whitespace of IFS, so an empty field (no row) stays a field when read
+      OLDREC+=("$h"$'\x1f'"$role"$'\x1f'"$db"$'\x1f'"$x"$'\x1f'"$ln"$'\x1f'"${d_there[$ln]:-0}"$'\x1f'"${d_row[$ln]:-}"$'\x1f'"${d_procs[$ln]:-0}")
     done
   done
   return 0
@@ -1112,7 +1113,7 @@ stale_report() {
   OLDREC_DBS=()
   [ ${#OLDREC[@]} -eq 0 ] && return 0
   for e in "${OLDREC[@]}"; do
-    IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+    IFS=$'\x1f' read -r h role db x dir there rowp procs <<< "$e"
     recs+="$h:$role:$db:$x:$dir:$there:$rowp:$procs;"
     [ -n "$rowp" ] && [[ " ${OLDREC_DBS[*]} " != *" $db "* ]] && OLDREC_DBS+=("$db")
     [ "$procs" != 0 ] && busy+="${busy:+, }$h ($role): $dir"
@@ -2736,13 +2737,13 @@ build_steps() {
 
 oldrec_nodes() {   # the nodes with OLDREC entries in the order they were checked (this server last), each once
   local e h seen=" "
-  for e in "${OLDREC[@]}"; do h=${e%%$'\t'*}; [[ $seen == *" $h "* ]] || { seen+="$h "; echo "$h"; }; done
+  for e in "${OLDREC[@]}"; do h=${e%%$'\x1f'*}; [[ $seen == *" $h "* ]] || { seen+="$h "; echo "$h"; }; done
 }
-oldrec_role() { local e; for e in "${OLDREC[@]}"; do [ "${e%%$'\t'*}" = "$1" ] && { e=${e#*$'\t'}; echo "${e%%$'\t'*}"; return; }; done; }
+oldrec_role() { local e; for e in "${OLDREC[@]}"; do [ "${e%%$'\x1f'*}" = "$1" ] && { e=${e#*$'\x1f'}; echo "${e%%$'\x1f'*}"; return; }; done; }
 oldrec_in_list() {   # oldrec_in_list <host> <db>: "'path','path'" of the rows OLDREC has there
   local e h role db x dir there rowp procs l=""
   for e in "${OLDREC[@]}"; do
-    IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+    IFS=$'\x1f' read -r h role db x dir there rowp procs <<< "$e"
     [ "$h" = "$1" ] && [ "$db" = "$2" ] && [ -n "$rowp" ] && l+="${l:+,}'$rowp'"
   done
   printf '%s' "$l"
@@ -2801,7 +2802,7 @@ st_old_records_check() {
   for h in $(oldrec_nodes); do
     role=$(oldrec_role "$h")
     local p=() e x dir there rowp procs hh rr dd
-    for e in "${OLDREC[@]}"; do IFS=$'\t' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
+    for e in "${OLDREC[@]}"; do IFS=$'\x1f' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
     on_node "$h" 60 0 old_copies check "${p[@]}" || { fail old_records_failed "$h: cannot check the log copy folders: $(one_line "$OUT" | cut -c1-200)"; return 1; }
     if printf '%s\n' "$OUT" | grep -q '^PROC '; then
       fail old_records_in_use "$h: replication of the earlier node still runs on its log copy folder: $(one_line "$(printf '%s\n' "$OUT" | grep '^PROC ' | cut -c6-)" | cut -c1-300)"; return 1
@@ -2836,7 +2837,7 @@ st_old_records_check() {
 st_old_records_remove() {
   local h=$1 role db l t ln e hh rr dd x dir there rowp procs p=() before left res=""
   role=$(oldrec_role "$h")
-  for e in "${OLDREC[@]}"; do IFS=$'\t' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
+  for e in "${OLDREC[@]}"; do IFS=$'\x1f' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
   on_node "$h" 120 0 old_copies remove "${p[@]}"
   local rm_rc=$RC
   while IFS= read -r ln; do
@@ -3212,7 +3213,7 @@ old_records_json() {
   local e h role db x dir there rowp procs first=1
   printf '['
   for e in "${OLDREC[@]}"; do
-    IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+    IFS=$'\x1f' read -r h role db x dir there rowp procs <<< "$e"
     [ $first = 1 ] || printf ','; first=0
     printf '{"node":%s,"role":%s,"db":%s,"host":%s,"folder":%s,"folder_exists":%s,"copied_log_path":%s,"row":%s,"replication_running":%s}' \
       "$(json_str "$h")" "$(json_str "$role")" "$(json_str "$db")" "$(json_str "$x")" "$(json_str "$dir")" \
@@ -3976,7 +3977,7 @@ if [ ${#OLDREC[@]} -gt 0 ]; then
     JOB[error]=confirm_old_records_removal
     what=""
     for e in "${OLDREC[@]}"; do
-      IFS=$'\t' read -r h role db x dir there rowp procs <<< "$e"
+      IFS=$'\x1f' read -r h role db x dir there rowp procs <<< "$e"
       w=""; [ "$there" = 1 ] && w="folder $dir"; [ -n "$rowp" ] && w+="${w:+, }applied position of $rowp in $db"
       what+="${what:+; }$h ($role): $w"
     done
