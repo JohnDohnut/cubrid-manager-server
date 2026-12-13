@@ -515,8 +515,9 @@ node_down() {
   return 1
 }
 
-# ha_start_bg <tag> : cubrid heartbeat start in the background (on the old master it does not return until another
-# node starts); ha_start_result <tag> reads its end: "RUNNING", or the output and "RC <status>"
+# ha_start_bg <tag> : cubrid heartbeat start in the background (the caller goes on at once: the old master alone
+# stays to-be-active until a node it has no log copy of starts, although its heartbeat start itself ends after its
+# process check, about 14 s on 11.4.5); ha_start_result <tag> reads its end: "RUNNING", or the output and "RC <status>"
 hb_start_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes_hbstart.$1"; }
 node_ha_start_bg() {
   local f

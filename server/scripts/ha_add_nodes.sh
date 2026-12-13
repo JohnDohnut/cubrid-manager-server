@@ -1759,8 +1759,9 @@ st_existing_repl_start() {   # <no> <host>
 # Every existing node takes the new host names only when its cub_master starts again. With --confirm-full-restart
 # the job stops every node (replicas, slaves, the master last: heartbeat stop, the databases running without HA, the
 # broker and the gateway, then cub_master; the manager keeps running on every node) and starts
-# them from the old master: the old master in the background (alone it can wait for another node), the new nodes
-# right after it without waiting, then the old master has to become active, then the other existing nodes. The old
+# them from the old master: the old master in the background (its heartbeat start ends after its process check, but
+# alone the node stays to-be-active until a node it has no log copy of starts), the new nodes right after it without
+# waiting, then the old master has to become active, then the other existing nodes. The old
 # master is never replaced: when it does not become active the job stops there and starts nothing more (another
 # node started first would become the master, and its applylogdb lock file would keep the old master's log).
 FULL_RESTART=0 FR_NEED=0
