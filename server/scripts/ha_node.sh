@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261213.2
+SCRIPT_VERSION=5.0.0-20261213.3
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -677,8 +677,13 @@ node_apply_probe() {
       *" applylogdb "*) printf '%s\n' "$c" | awk '{ for (i=1; i<=NF; i++) { if ($i == "-L") p=$(i+1); else if ($i ~ /^--max-mem-size=/) { m=$i; sub(/^--max-mem-size=/, "", m) } else if ($i ~ /@/) d=$i } split(d, a, "@"); print "RUN_APPLY " a[1] " " p " " m }' ;;
     esac
   done
+  # the servers that run (paramdump of one that does not run fails, and there is nothing to compare then)
+  local up pd prc
+  up=" $(timeout 30 "${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
   for db in "$@"; do
-    timeout 30 "${EN[@]}" cubrid paramdump "$db@localhost" </dev/null 2>/dev/null | awk -v db="$db" -F= '
+    pd=$(timeout 30 "${EN[@]}" cubrid paramdump "$db@localhost" </dev/null 2>/dev/null); prc=$?
+    [ $prc != 0 ] && [[ $up == *" $db "* ]] && echo "PROBE_FAILED cubrid paramdump $db ended with $prc while the server runs"
+    printf '%s\n' "$pd" | awk -v db="$db" -F= '
       /[Ss]erver/ && /aram/ { srv=1 }
       srv && ($1 == "ha_copy_log_timeout" || $1 == "use_user_hosts") { print "RUN_SRV " db " " $1 "=" $2 }'
   done

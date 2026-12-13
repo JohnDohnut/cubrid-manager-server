@@ -617,7 +617,7 @@ st_precheck() {
     for db in "${D[@]}"; do
       [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$db is not running as standby here (the backup source): $(printf '%s\n' "$OUT" | grep "^$db ")"; return 1; }
     done
-    on_node "$L" 60 0 hb_status
+    on_node "$L" 60 0 hb_status || { fail precheck_failed "cannot read the heartbeat status here (to find the master): $(call_why)"; return 1; }
     MASTER_HOST=$(printf '%s\n' "$OUT" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority [0-9]*, state master).*/\1/p' | head -1)
     [ -n "$MASTER_HOST" ] || { fail precheck_failed "no master in the heartbeat list here: $(printf '%s\n' "$OUT" | grep -E '^[[:space:]]*Node ' | tr -s ' ' | tr '\n' ';')"; return 1; }
     [[ " $(list_hosts "$NODE_LIST") " == *" $MASTER_HOST "* ]] || { fail precheck_failed "the master $MASTER_HOST is not in ha_node_list ($NODE_LIST)"; return 1; }
@@ -1436,7 +1436,8 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   fi
   # a small transfer into a folder of its own, removed again
   local t="$r/$TAG.preflight" made=0
-  on_node "$h" 30 0 exists "$r"; [[ $OUT == *"MISSING"* ]] && made=1
+  on_node "$h" 30 0 exists "$r" || { fail precheck_failed "$h: cannot check whether $r exists: $(call_why)"; return 1; }
+  [[ $OUT == *"MISSING"* ]] && made=1
   if ! on_node "$h" 30 0 mkdir "$t"; then
     pf_note "$h" "$t" cannot_create "$OUT"
     fail transfer_failed "$h: cannot create $t"
@@ -1447,7 +1448,8 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   send_file "$h" "$tf" "$t/transfer-test"
   local prc=$? pout=$OUT
   rm -f "$tf"
-  on_node "$h" 30 0 remove "$t"
+  local rmok=1 rmwhy=""
+  on_node "$h" 30 0 remove "$t" || { rmok=0; rmwhy=$(call_why); }
   [ $made = 1 ] && on_node "$h" 30 0 rmdir_empty "$r"
   [ "$prc" = 130 ] && { fail cancelled "cancelled during the test transfer to $h"; return 1; }
   if [ "$prc" -ne 0 ]; then
@@ -1455,6 +1457,8 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     fail transfer_failed "$h: a test transfer failed: $(one_line "$pout")"
     return 1
   fi
+  # the test folder is no change of the job's (no undo): it must not stay behind
+  [ $rmok = 1 ] || { fail precheck_failed "$h: cannot remove the test folder $t (remove it by hand): $rmwhy"; return 1; }
   return 0
 }
 
@@ -1533,9 +1537,15 @@ st_convert_restart() {
 }
 
 st_convert_verify() {
-  local db waiting=("${D[@]}") still end=$(( $(epoch) + 180 ))
+  local db waiting=("${D[@]}") still end=$(( $(epoch) + 180 )) cnote=""
   while [ "$(epoch)" -lt "$end" ]; do
-    on_node "$L" 120 0 mode "${waiting[@]}"
+    # a call without an answer is no "not active yet": the job stops on it (its own code after the step)
+    if ! on_node "$L" 120 0 mode "${waiting[@]}"; then
+      cnote="cannot read the HA mode of ${waiting[*]} here: $(call_why)"
+      [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+      sleep 2; continue
+    fi
+    cnote=""
     still=()
     for db in "${waiting[@]}"; do [[ $OUT == *"$db active"* ]] || still+=("$db"); done
     waiting=("${still[@]}")
@@ -1547,7 +1557,7 @@ st_convert_verify() {
     [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
     sleep 2
   done
-  fail verify_failed "not the active master: ${waiting[*]}"
+  fail verify_failed "not the active master: ${waiting[*]}${cnote:+ (last read: $cnote)}"
 }
 
 st_convert_start_others() {
@@ -1591,7 +1601,7 @@ st_new_config() {   # <no> <host> <role>
   undo_add "$no" "$h" undo_file "$cubrid/conf/cubrid_ha.conf" "$TAG.$no"
   on_node "$h" 60 0 conf_edit "$cubrid/conf/cubrid_ha.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "$h cubrid_ha.conf: $OUT"; return 1; }
   # restoreslave computes the copied log path from this folder (realpath): it has to exist before the restore
-  on_node "$h" 30 0 exists "${N_HOME[$h]}"
+  on_node "$h" 30 0 exists "${N_HOME[$h]}" || { fail command_failed "$h: cannot check whether ${N_HOME[$h]} exists: $(call_why)"; return 1; }
   if [[ $OUT == *MISSING* ]]; then
     undo_add "$no" "$h" rmdir_empty "${N_HOME[$h]}"
     on_node "$h" 30 0 mkdir "${N_HOME[$h]}" || { fail command_failed "$h: cannot create ${N_HOME[$h]}"; return 1; }
@@ -1729,7 +1739,8 @@ st_new_ha_start() {   # <no> <host> [bg]: bg (full restart) starts heartbeat in 
 
 st_peer_repl_start() {   # <no> <host>: copies from the other new slaves that heartbeat start did not start
   local no=$1 h=$2 x db missing
-  on_node "$h" 60 0 hb_status
+  # without its answer every copy would look missing: repl start is not tried on a guess
+  on_node "$h" 60 0 hb_status || { fail command_failed "$h: cannot read the heartbeat status: $(call_why)"; return 1; }
   for x in "${NEW_SLAVES[@]}"; do
     [ "$x" = "$h" ] && continue
     missing=0
@@ -1783,7 +1794,8 @@ st_existing_repl_start() {   # <no> <host>
   for x in "${NEW_SLAVES[@]}"; do
     local dirs=()
     for db in "${D[@]}"; do dirs+=("$base/${db}_$x"); done
-    on_node "$h" 60 0 exists "${dirs[@]}"
+    # which copy folders repl start makes (the undo removes those): not known without the answer
+    on_node "$h" 60 0 exists "${dirs[@]}" || { fail command_failed "$h: cannot check the log copy folders: $(call_why)"; return 1; }
     for db in "${D[@]}"; do
       [[ $OUT == *"MISSING $base/${db}_$x"* ]] && undo_add "$no" "$h" remove "$base/${db}_$x"
     done
@@ -2417,7 +2429,13 @@ st_apply_pending() {   # restart_later: what still needs a restart, per node
 st_apply_mark() {
   on_node "$2" 60 0 apply_mark && return 0
   # after a node adding job everything is done: a copy that cannot be kept is only reported
-  if [ "$MODE" != apply ]; then log "$2: cannot keep the copies of the setting files: $(one_line "$OUT")"; return 0; fi
+  # (apply_mark_failed: the next settings apply compares that node with older copies and may list changes it did not make)
+  if [ "$MODE" != apply ]; then
+    log "$2: cannot keep the copies of the setting files: $(call_why)"
+    [[ " ${JOB[apply_mark_failed]:-} " == *" $2 "* ]] || JOB[apply_mark_failed]+="${JOB[apply_mark_failed]:+ }$2"
+    job_write
+    return 0
+  fi
   fail command_failed "$2: cannot record the applied settings: $(one_line "$OUT")"
 }
 
@@ -2491,14 +2509,19 @@ st_verify() {   # <no> <host>: standby, and a log copy from every other ha_node_
   local no=$1 h=$2 db x want=() missing last="" end=$(( $(epoch) + 120 ))
   for x in $(list_hosts "$(final_node_list)"); do [ "$x" = "$h" ] || want+=("$x"); done
   while [ "$(epoch)" -lt "$end" ]; do
-    on_node "$h" 120 0 mode "${D[@]}"
+    # a call without an answer is no "not yet": the step stops on it with the reason
     missing=()
-    for db in "${D[@]}"; do [[ $OUT == *"$db standby"* ]] || missing+=("$db not standby"); done
+    if ! on_node "$h" 120 0 mode "${D[@]}"; then missing+=("cannot read the HA mode of ${D[*]}: $(call_why)")
+    else
+      for db in "${D[@]}"; do [[ $OUT == *"$db standby"* ]] || missing+=("$db not standby"); done
+    fi
     if [ ${#missing[@]} -eq 0 ]; then
-      on_node "$h" 60 0 hb_status
-      for db in "${D[@]}"; do
-        for x in "${want[@]}"; do [[ $OUT == *"Copylogdb $db@$x:"* ]] || missing+=("no copy of $db from $x"); done
-      done
+      if ! on_node "$h" 60 0 hb_status; then missing+=("cannot read the heartbeat status: $(call_why)")
+      else
+        for db in "${D[@]}"; do
+          for x in "${want[@]}"; do [[ $OUT == *"Copylogdb $db@$x:"* ]] || missing+=("no copy of $db from $x"); done
+        done
+      fi
     fi
     if [ ${#missing[@]} -eq 0 ]; then
       for db in "${D[@]}"; do repl_verify "$h" "$db" || return 1; done
@@ -2539,9 +2562,9 @@ repl_put() {
 }
 lsa_lt() { ! lsa_ge "$1" "$2"; }
 # repl_pids <host> <db>: "<copylogdb pid> <applylogdb pid>" of the replication from the master ("none" when missing)
-repl_pids() {
+repl_pids() {   # prints "fail" when the status gave no answer (it runs in a subshell: the caller looks at that)
   local c a
-  on_node "$1" 60 0 hb_status
+  on_node "$1" 60 0 hb_status || { printf 'fail'; return 1; }
   c=$(printf '%s\n' "$OUT" | sed -n "s|^[[:space:]]*Copylogdb $2@$MASTER_HOST:.* (pid \([0-9]*\),.*|\1|p" | head -1)
   a=$(printf '%s\n' "$OUT" | sed -n "s|^[[:space:]]*Applylogdb $2@localhost:.*/$2_$MASTER_HOST (pid \([0-9]*\),.*|\1|p" | head -1)
   printf '%s %s' "${c:-none}" "${a:-none}"
@@ -2565,6 +2588,10 @@ repl_verify() {
   dir="${N_HOME[$h]:-${N_COPYBASE[$h]}}/${db}_$MASTER_HOST"
   TARGET_LSA="" SCAN_NOTE="" REPL_INFO=""
   pids0=$(repl_pids "$h" "$db")
+  if [ "$pids0" = fail ]; then
+    why="the heartbeat status of $h gave no answer"
+    repl_put "$h" "$db" no "$why"; fail repl_not_verified "$h: $why"; return 1
+  fi
   if [[ $pids0 == *none* ]]; then
     why=""; [[ ${pids0% *} == none ]] && why="no copylogdb of $db from $MASTER_HOST"
     [[ ${pids0#* } == none ]] && why="${why:+$why, }no applylogdb of $db from $MASTER_HOST"
@@ -2577,9 +2604,20 @@ repl_verify() {
   stable_since=$(epoch)
   end=$(( $(epoch) + REPL_SEC ))
   while :; do
-    on_node "$h" 60 0 repl_info "$db" "$MASTER_HOST" "$dir"
-    info=$OUT REPL_INFO=$OUT
-    pids=$(repl_pids "$h" "$db")
+    # a read without an answer is asked again within the time; when the time is up it is the reason
+    local rnote=""
+    if ! on_node "$h" 60 0 repl_info "$db" "$MASTER_HOST" "$dir"; then rnote="the replication positions of $db could not be read: $(call_why)"
+    else
+      info=$OUT REPL_INFO=$OUT
+      pids=$(repl_pids "$h" "$db")
+      [ "$pids" = fail ] && rnote="the heartbeat status of $h gave no answer"
+    fi
+    if [ -n "$rnote" ]; then
+      if [ "$(epoch)" -ge "$end" ]; then repl_put "$h" "$db" no "$rnote"; fail repl_not_verified "$h: $rnote"; return 1; fi
+      log "$h: $rnote (asked again)"
+      [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+      sleep 5; continue
+    fi
     OUT=$info
     if [ "$pids" != "$pids0" ]; then
       restarts=$(( restarts + 1 ))
@@ -2625,7 +2663,7 @@ st_verify_existing() {   # every existing node copies the new slaves' logs
   local h db x
   [ ${#NEW_SLAVES[@]} -eq 0 ] && return 0
   for h in "$L" "${EX_HOST[@]}"; do
-    on_node "$h" 60 0 hb_status
+    on_node "$h" 60 0 hb_status || { fail verify_failed "$h: cannot read the heartbeat status: $(call_why)"; return 1; }
     for db in "${D[@]}"; do
       for x in "${NEW_SLAVES[@]}"; do
         [[ $OUT == *"Copylogdb $db@$x:"* ]] || { fail verify_failed "$h: no copy of $db from $x"; return 1; }

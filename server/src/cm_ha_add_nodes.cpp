@@ -202,6 +202,37 @@ namespace
     return true;
   }
 
+  /* a state file that may be missing: true with its content (empty when it does not exist), false with *why when it
+     is there and cannot be read */
+  bool read_state (const string &path, string *data, string *why)
+  {
+    data->clear ();
+    int fd = open (path.c_str (), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      {
+	if (errno == ENOENT)
+	  {
+	    return true;
+	  }
+	*why = "cannot read " + path + ": " + strerror (errno);
+	return false;
+      }
+    char buf[4096];
+    ssize_t n;
+    while ((n = read (fd, buf, sizeof (buf))) > 0)
+      {
+	data->append (buf, (size_t) n);
+      }
+    int e = errno;
+    close (fd);
+    if (n < 0)
+      {
+	*why = "cannot read " + path + ": " + strerror (e);
+	return false;
+      }
+    return true;
+  }
+
   vector<string> split (const string &s, char sep)
   {
     vector<string> out;
@@ -1397,6 +1428,8 @@ namespace
       }
     if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
       {
+	/* the answer still has the end; the file keeps "running" and the next call settles it again */
+	LOG_WARN ("ha_add_nodes: cannot write the end (%s) of %s: %s", job["ending"].c_str (), dir.c_str (), strerror (errno));
 	unlink ((dir + "/job.tmp.status").c_str ());
       }
   }
@@ -2166,7 +2199,13 @@ namespace
 	string d = cubrid_dir () + "/tmp/hs" + random_hex (4);
 	if (mkdir (d.c_str (), 0700) == 0)
 	  {
-	    write_file (d + "/owner", owner + "\n", 0600);
+	    /* without its owner the sweep would take the folder of a running job for a left one */
+	    if (!write_file (d + "/owner", owner + "\n", 0600))
+	      {
+		LOG_WARN ("ha_add_nodes: cannot write %s/owner: %s", d.c_str (), strerror (errno));
+		rmdir (d.c_str ());
+		return "";
+	      }
 	    return d;
 	  }
       }
@@ -2181,17 +2220,22 @@ namespace
   }
 
   /* ends the ControlMasters of a folder and removes it; only a folder make_control_dir () made */
-  void remove_control_dir (const ssh_tools &t, const string &d)
+  bool remove_control_dir (const ssh_tools &t, const string &d)
   {
     string prefix = cubrid_dir () + "/tmp/hs";
     if (d.compare (0, prefix.size (), prefix) != 0 || d.find ('/', prefix.size ()) != string::npos || d.size () <= prefix.size ())
       {
-	return;
+	return true;
       }
     DIR *dp = opendir (d.c_str ());
     if (dp == NULL)
       {
-	return;
+	if (errno == ENOENT)
+	  {
+	    return true;
+	  }
+	LOG_WARN ("ha_add_nodes: cannot open %s to end its ssh connections: %s", d.c_str (), strerror (errno));
+	return false;
       }
     struct dirent *e;
     while ((e = readdir (dp)) != NULL)
@@ -2207,10 +2251,18 @@ namespace
 	  {
 	    master_exit (t, p);
 	  }
-	unlink (p.c_str ());
+	if (unlink (p.c_str ()) != 0 && errno != ENOENT)
+	  {
+	    LOG_WARN ("ha_add_nodes: cannot remove %s: %s", p.c_str (), strerror (errno));
+	  }
       }
     closedir (dp);
-    rmdir (d.c_str ());
+    if (rmdir (d.c_str ()) != 0 && errno != ENOENT)
+      {
+	LOG_WARN ("ha_add_nodes: cannot remove %s: %s", d.c_str (), strerror (errno));
+	return false;
+      }
+    return true;
   }
 
   /* the ControlMasters a job's last run left behind (its watcher is gone too): end them */
@@ -2224,8 +2276,11 @@ namespace
     ssh_tools t;
     string missing;
     find_ssh_tools (&t, &missing);
-    remove_control_dir (t, trim (d));
-    unlink ((dir + "/control_dir").c_str ());
+    /* the record stays while the folder does: the next status call or start tries again */
+    if (remove_control_dir (t, trim (d)))
+      {
+	unlink ((dir + "/control_dir").c_str ());
+      }
   }
 
   /*
@@ -2301,7 +2356,10 @@ namespace
 	      }
 	  }
 	LOG_INFO ("ha_add_nodes: ending the ssh connections left in %s (of %s)", d.c_str (), owner.c_str ());
-	remove_control_dir (t, d);
+	if (!remove_control_dir (t, d))
+	  {
+	    LOG_WARN ("ha_add_nodes: %s is left (see the lines above)", d.c_str ());
+	  }
       }
   }
 
@@ -2480,24 +2538,34 @@ namespace
   }
 
   /* a job folder with everything in it (plain files only) */
-  void remove_job_dir (const string &dir)
+  bool remove_job_dir (const string &dir)
   {
     DIR *dp = opendir (dir.c_str ());
     if (dp == NULL)
       {
-	return;
+	if (errno == ENOENT)
+	  {
+	    return true;
+	  }
+	LOG_WARN ("ha_add_nodes: cannot open %s to remove it: %s", dir.c_str (), strerror (errno));
+	return false;
       }
     struct dirent *e;
     while ((e = readdir (dp)) != NULL)
       {
 	string name = e->d_name;
-	if (name != "." && name != "..")
+	if (name != "." && name != ".." && unlink ((dir + "/" + name).c_str ()) != 0 && errno != ENOENT)
 	  {
-	    unlink ((dir + "/" + name).c_str ());
+	    LOG_WARN ("ha_add_nodes: cannot remove %s/%s: %s", dir.c_str (), name.c_str (), strerror (errno));
 	  }
       }
     closedir (dp);
-    rmdir (dir.c_str ());
+    if (rmdir (dir.c_str ()) != 0 && errno != ENOENT)
+      {
+	LOG_WARN ("ha_add_nodes: cannot remove %s: %s", dir.c_str (), strerror (errno));
+	return false;
+      }
+    return true;
   }
 
   string one_line (string s)
@@ -3056,11 +3124,18 @@ ha_jobs (Json::Value &response)
 	{
 	  continue;
 	}
-      std::map<string, string> job = key_values (state_of (root + "/" + u, "job"));
+      string jtext, jwhy;
+      if (!read_state (root + "/" + u + "/job", &jtext, &jwhy))
+	{
+	  /* a job that cannot be read may hold the lock: not an empty list */
+	  closedir (dp);
+	  return fail_resp (response, jwhy);
+	}
+      std::map<string, string> job = key_values (jtext);
       string st = job["status"];
       if (st.empty ())
 	{
-	  continue;
+	  continue;	/* a folder whose script has not written its first state yet (or no job folder) */
 	}
       bool alive = proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"] && !job["pid_start"].empty ();
       if (st == "running" && !alive)
@@ -3091,9 +3166,11 @@ ha_jobs (Json::Value &response)
       closedir (dp);
     }
   response["jobs"] = list;
-  string gl, ll;
-  read_file (root + "/group_lock", &gl);
-  read_file (root + "/lock", &ll);
+  string gl, ll, lwhy;
+  if (!read_state (root + "/group_lock", &gl, &lwhy) || !read_state (root + "/lock", &ll, &lwhy))
+    {
+      return fail_resp (response, lwhy);
+    }
   std::istringstream gs (gl);
   string gh, gu, gt, ge;
   gs >> gh >> gu >> gt >> ge;
@@ -3651,6 +3728,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  Json::Value &a = acc[i];
 	  if (!a.isObject ())
 	    {
+	      LOG_WARN ("ha_add_nodes: db_accounts[%u] is not an object: not used", (unsigned) i);
 	      continue;
 	    }
 	  lock_touch (uuid);	/* each check can take half a minute */
@@ -3660,16 +3738,29 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	      pw = a["password"].asString ();
 	      a["password"] = "";
 	    }
-	  if (!valid_name (db) || !valid_name (user) || pw.find ('\n') != string::npos)
+	  if (!valid_name (db))
 	    {
+	      LOG_WARN ("ha_add_nodes: db_accounts[%u] has no valid db name: not used", (unsigned) i);
+	      wipe (pw);
+	      continue;
+	    }
+	  if (!valid_name (user) || pw.find ('\n') != string::npos)
+	    {
+	      /* the database row of the plan says why it was not checked */
+	      lines += db + "\t" + "failed" + "\t" + (valid_name (user) ? "the password has a line break: not used" : "invalid user name: not used") + "\n";
 	      wipe (pw);
 	      continue;
 	    }
 	  string tables, msg, st = pk_check (db, user, pw, &tables, &msg);
 	  lines += db + "\t" + st + "\t" + (st == "failed" ? msg : tables) + "\n";
 	}
-      std::ofstream pk ((dir + "/pk_check").c_str ());
-      pk << lines;
+      if (!write_file (dir + "/pk_check", lines, 0600))
+	{
+	  int e = errno;
+	  remove_job_dir (dir);
+	  lock_release_if (uuid, lock_prev);
+	  return give_up_job_dir ("cannot write " + dir + "/pk_check", e);
+	}
     }
   /* the dba passwords of a run (only to delete what an earlier node of the same name left): "<db> NUL <password> NUL"
      pairs, written once into a pipe that the script reads as its descriptor 5 when it starts. Never in an argument,
@@ -3747,7 +3838,13 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       undo_start ();
       return give_up ("busy: another job took the lock while this one was logging in to the nodes");
     }
-  write_file (dir + "/node_checks", node_checks_text (ls.nodes), 0600);
+  if (!write_file (dir + "/node_checks", node_checks_text (ls.nodes), 0600))
+    {
+      /* the status would show no node checks: nothing starts */
+      int e = errno;
+      undo_start ();
+      return give_up_job_dir ("cannot write " + dir + "/node_checks", e);
+    }
   /* C4: the script runs as the child of the watcher, which logs out of every node when the script ends. Both
      run from the descriptors they were checked through: the watcher is 4, the script it starts is 3. */
   vector<string> argv = { "/dev/fd/4", "--ssh-config", ls.cfg, "--cp-dir", ls.ctl_dir, "--", action, "--job-dir", dir,
@@ -3798,7 +3895,12 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
   bool started = false, watching = spawned;
   if (spawned)
     {
-      write_file (dir + "/watch_pid", std::to_string ((long) watcher) + " " + watcher_start + "\n", 0600);
+      if (!write_file (dir + "/watch_pid", std::to_string ((long) watcher) + " " + watcher_start + "\n", 0600))
+	{
+	  /* the job runs: its own pid (job file) keeps its ssh folder from the sweep; only the first 2 minutes'
+	     status before its first state go by the folder's age */
+	  LOG_WARN ("ha_add_nodes: cannot write %s/watch_pid: %s", dir.c_str (), strerror (errno));
+	}
       /* answer once the script has written its first state: a status call right after this answer then sees
 	 this job running at its first step (rollback and cleanup: not the earlier job's end state) */
       for (int i = 0; i < 100 && !started && watching; i++)
@@ -4153,6 +4255,9 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
      stale), and the backup files ("host:path;", remove by hand) */
   response["lock_release_failed"] = job["lock_release_failed"];
   response["backup_left"] = job["backup_left"];
+  /* a node adding job that could not keep a node's copies of its setting files (the next settings apply may list
+     changes there that were made by this job) */
+  response["apply_mark_failed"] = job["apply_mark_failed"];
   /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {
