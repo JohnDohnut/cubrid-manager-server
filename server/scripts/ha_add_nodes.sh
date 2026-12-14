@@ -2024,11 +2024,15 @@ wait_active() {
 # or to-be-master: every node started with it is stopped (heartbeat and cub_master), so none of them takes the
 # master over unwatched later (a restored node may lag); the old master is left as it is for the diagnosis. OUT says
 # what happened; FR_STALL (job file: stalled_*) records it. 130: cancelled.
+# FR_ALSO_WATCH: the other nodes of the group, stopped now (U12): watched as well while the old master is not active;
+# one that became master or to-be-master on its own (a reboot: cubrid service start) is stopped with the others
+FR_ALSO_WATCH=()
 fr_wait_master() {
   local idle=$1 mh=$2 dbs=() rc c stopped="" note
   IFS=, read -ra dbs <<< "$3"
   shift 3
-  WA_WATCH=("$@") WA_WATCH_ALL=("$@")
+  WA_WATCH=("$@" "${FR_ALSO_WATCH[@]}") WA_WATCH_ALL=("$@")
+  FR_ALSO_WATCH=()
   wait_active "$mh" "$idle" "${dbs[@]}"; rc=$?
   # active: the nodes started with it are looked at once more (it can be demoted right after; until the other
   # existing nodes start, the nodes started with it are the only other candidates). This narrows the gap, it does
@@ -2037,7 +2041,9 @@ fr_wait_master() {
   if [ $rc = 0 ] && [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rc=2; when="right after $mh (the old master) was seen active"; }; fi
   WA_WATCH=()
   [ $rc = 0 ] || [ $rc = 130 ] && return $rc
-  if [ $rc = 2 ]; then set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 $when"; set -- "${WA_WATCH_ALL[@]}"
+  if [ $rc = 2 ]; then
+    set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 $when"; c=$1; set -- "${WA_WATCH_ALL[@]}"
+    [[ " $* " == *" $c "* ]] || set -- "$@" "$c"
   else note="$mh (the old master) did not become active: $OUT"
   fi
   for c in "$@"; do
@@ -2071,7 +2077,35 @@ st_full_stop() {   # <no> <host>
   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
 }
 
+# fr_recheck_down <old master> <spec>...: right before the old master starts, every other node of the group has to be
+# still stopped (U12: a node rebooted in the stopped window starts HA by itself with heartbeat in service=). One that
+# runs HA is stopped again (as its full stop did: <spec> host/broker/manager/gateway/other dbs) and recorded in
+# self_started. A status that cannot be read is logged; the wait looks at that node again (FR_ALSO_WATCH)
+fr_recheck_down() {
+  local mh=$1 s h o st
+  shift
+  for s in "$@"; do
+    IFS=/ read -r h _ _ _ o <<< "$s"
+    [ "$h" = "$mh" ] && continue
+    is_abandoned "$h" && continue
+    on_node "$h" 60 0 hb_status
+    [[ $OUT == *"HB_NO_MASTER"* ]] && continue
+    if [[ $OUT != *"HA-Node Info"* ]]; then log "$h: its HA state could not be read before $mh starts (watched while waiting): $(call_why)"; continue; fi
+    st=$(printf '%s\n' "$OUT" | sed -n 's/.*HA-Node Info (current [^,]*, state \([a-z_-]*\)).*/\1/p' | head -1)
+    log "$h runs HA (${st:-unknown}) although the full restart stopped it: stopped again before $mh starts"
+    on_node "$h" 900 0 down ${o//,/ } || { fail command_failed "$h started HA by itself while the group was stopped (${st:-unknown}) and could not be stopped again: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    JOB[self_started]+="${JOB[self_started]:+ }$h:${st:-unknown}"; job_write
+  done
+  return 0
+}
+
 st_full_start_master() {   # <no>
+  local h specs=()
+  for h in $(existing_order) "${NEW_HOST[@]}"; do
+    [ "$h" = "$MASTER_HOST" ] && continue
+    if fr_existing "$h"; then specs+=("$(fr_spec "$h")"); else specs+=("$h////"); fi
+  done
+  fr_recheck_down "$MASTER_HOST" "${specs[@]}" || return 1
   on_node "$MASTER_HOST" 60 0 ha_start_bg "$TAG.$1" || { fail command_failed "$MASTER_HOST: cubrid heartbeat start could not be started: $(one_line "$OUT")"; return 1; }
 }
 
@@ -2079,6 +2113,8 @@ st_full_wait_master() {
   local rc i with=()
   # the nodes started with the old master (full_start_new steps)
   for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_new ] && with+=("${S_NODE[$i]}"); done
+  # the existing nodes, still stopped, are watched too (U12)
+  FR_ALSO_WATCH=(); for i in $(existing_order); do [ "$i" = "$MASTER_HOST" ] || FR_ALSO_WATCH+=("$i"); done
   fr_wait_master "$IDLE_SEC" "$MASTER_HOST" "$(join_by , "${D[@]}")" "${with[@]}"; rc=$?
   [ $rc = 130 ] && { fail cancelled cancelled; return 1; }
   if [ $rc != 0 ]; then
@@ -2245,6 +2281,7 @@ group_start() {
     bgs+=("$h")
     break
   done
+  FR_ALSO_WATCH=(); for s in "${specs[@]:1}"; do h=${s%%/*}; [[ " ${bgs[*]} " == *" $h "* ]] || FR_ALSO_WATCH+=("$h"); done
   fr_wait_master "$idle" "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || return 1
   JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
   for s in "${specs[@]}"; do
