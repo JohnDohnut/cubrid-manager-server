@@ -2624,6 +2624,16 @@ ap_detect() {
   # the level of each node, then of the group
   local e lv
   for h in $L "${EX_HOST[@]}"; do AP_LEVEL[$h]=0; AP_KEYS[$h]=""; done
+  # disabled: apply always does a full restart (12-14). The judgment per key (ap_judge) still gives each change its
+  # reason and the refusals; a change that one node's restart would apply (level 2) is applied by the full restart
+  # (level 4) like the others. To bring the node restart back, drop this rewrite and uncomment the marked blocks
+  local ai
+  for ai in "${!AP_CHANGES[@]}"; do
+    tsplit "${AP_CHANGES[$ai]}"
+    if [ "${TF[6]}" = 2 ] || [ "${TF[6]}" = 3 ]; then
+      TF[6]=4; AP_CHANGES[$ai]=$(IFS=$'\t'; printf '%s' "${TF[*]}")
+    fi
+  done
   for e in "${AP_CHANGES[@]}"; do
     tsplit "$e"; h=${TF[0]} f=${TF[1]} k=${TF[2]} lv=${TF[6]}
     [ "$lv" -gt "${AP_LEVEL[$h]}" ] && AP_LEVEL[$h]=$lv
@@ -2641,10 +2651,12 @@ ap_detect() {
   done
   AP_OVERALL=0
   for h in $L "${EX_HOST[@]}"; do
-    # the master cannot restart alone (a failover): its restart is the full restart
-    [ "$h" = "$MASTER_HOST" ] && [ "${AP_LEVEL[$h]}" = 2 ] && AP_LEVEL[$h]=4
+    # disabled: apply always does a full restart (the master's own restart was the full restart already)
+    # [ "$h" = "$MASTER_HOST" ] && [ "${AP_LEVEL[$h]}" = 2 ] && AP_LEVEL[$h]=4
     [ "${AP_LEVEL[$h]}" -gt "$AP_OVERALL" ] && AP_OVERALL=${AP_LEVEL[$h]}
   done
+  # a change anywhere restarts the whole group: every node gets the full restart's level (the plan lists them all)
+  if [ "$AP_OVERALL" = 4 ]; then for h in $L "${EX_HOST[@]}"; do [ "${AP_LEVEL[$h]}" = 9 ] || AP_LEVEL[$h]=4; done; fi
   [ "$AP_OVERALL" = 4 ] && [ "$RESTART_LATER" = 0 ] && FULL_RESTART=1
   fr_collect
   return 0
@@ -2661,16 +2673,17 @@ ap_build_steps() {
     for h in $(existing_order); do step_add S18 full_rest "Full restart: start the broker and other databases that ran before" "$h" ""; done
   elif [ "$AP_OVERALL" -ge 2 ]; then
     # (a full restart without restart_later is the branch above)
-    if [ "$RESTART_LATER" = 0 ]; then
-      # one node at a time: the next one restarts only after this one copies and applies the master's log again
-      for h in $(existing_order); do
-        [ "${AP_LEVEL[$h]}" = 2 ] || continue
-        step_add A2 apply_node_restart "Restart the node (HA, its databases and broker, cub_master)" "$h" ""
-        step_add S19 verify "Check the node's replication from the master" "$h" ""
-      done
-    else
-      step_add A4 apply_pending "Record the nodes that still need a restart" "" ""
-    fi
+    # disabled: apply always does a full restart (the node restart, one node at a time, below)
+    # if [ "$RESTART_LATER" = 0 ]; then
+    #   # one node at a time: the next one restarts only after this one copies and applies the master's log again
+    #   for h in $(existing_order); do
+    #     [ "${AP_LEVEL[$h]}" = 2 ] || continue
+    #     step_add A2 apply_node_restart "Restart the node (HA, its databases and broker, cub_master)" "$h" ""
+    #     step_add S19 verify "Check the node's replication from the master" "$h" ""
+    #   done
+    # else
+    step_add A4 apply_pending "Record the nodes that still need a restart" "" ""
+    # fi
   fi
   if [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" = 0 ]; then
     if [ "$FULL_RESTART" = 1 ]; then
@@ -2690,15 +2703,16 @@ node_up() {
   on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ }
 }
 
-st_apply_node_restart() {   # <no> <host>: a slave or replica with its cub_master (the same stop as the full restart)
-  local no=$1 h=$2
-  fr_refresh "$h"
-  undo_add "$no" "$h" node_up "$(fr_spec "$h")"
-  on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
-  on_node "$h" 600 0 ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
-  on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
-    || { fail command_failed "$h: starting what ran before (broker, gateway, other databases) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
-}
+# disabled: apply always does a full restart (the node restart of a settings apply, kept for later)
+# st_apply_node_restart() {   # <no> <host>: a slave or replica with its cub_master (the same stop as the full restart)
+#   local no=$1 h=$2
+#   fr_refresh "$h"
+#   undo_add "$no" "$h" node_up "$(fr_spec "$h")"
+#   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
+#   on_node "$h" 600 0 ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+#   on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
+#     || { fail command_failed "$h: starting what ran before (broker, gateway, other databases) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+# }
 
 st_apply_pending() {   # restart_later: what still needs a restart, per node
   # row 303: written whole into a temporary file, then renamed; a write that fails is the step's failure
@@ -2779,7 +2793,8 @@ write_plan_apply() {
     local cr=()
     if [ "$RESTART_LATER" = 0 ]; then
       [ "$AP_OVERALL" = 4 ] && cr+=(confirm_full_restart)
-      [ "$AP_OVERALL" = 2 ] && cr+=(confirm_node_restart)
+      # disabled: apply always does a full restart
+      # [ "$AP_OVERALL" = 2 ] && cr+=(confirm_node_restart)
     fi
     read -ra sc <<< "$(stale_confirms)"; cr+=("${sc[@]}")
     printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s,"auto_rollback":%s,"stale_locks":%s}\n' "$(json_arr "${cr[@]}")" \
@@ -3269,7 +3284,8 @@ run_step() {   # run_step <index>
     full_start_existing) st_full_start_existing "$no" "$h" ;;
     full_rest) st_full_rest "$no" "$h" ;;
     verify) st_verify "$no" "$h" ;;
-    apply_node_restart) st_apply_node_restart "$no" "$h" ;;
+    # disabled: apply always does a full restart
+    # apply_node_restart) st_apply_node_restart "$no" "$h" ;;
     apply_pending) st_apply_pending ;;
     apply_mark) st_apply_mark "$no" "$h" ;;
     verify_existing) st_verify_existing ;;
@@ -4408,8 +4424,9 @@ if [ "$MODE" = apply ]; then
   if [ "$AP_OVERALL" = 9 ]; then
     JOB[error]=config_change_refused; JOB[message]=$AP_REFUSE_MSG; JOB[error_action]=$(action_for config_change_refused); finish fail
   fi
-  # row 282: the judgment per node ("<host> <level>"), so a run can be held to the plan the user saw (--plan-uuid)
-  for h in $(existing_order); do printf '%s %s\n' "$h" "${AP_LEVEL[$h]:-0}"; done | sort > "$JOB_DIR/ap_judgment" 2>/dev/null || state_full
+  # row 282: the changed files and keys that need the restart ("<host> <file> <key>"), so a run can be held to the plan
+  # the user saw (--plan-uuid); the apply is always the full restart, so the list is what decides
+  for e in "${AP_CHANGES[@]}"; do tsplit "$e"; [ "${TF[6]}" -ge 2 ] && printf '%s %s %s\n' "${TF[0]}" "${TF[1]}" "${TF[2]}"; done | sort -u > "$JOB_DIR/ap_judgment" 2>/dev/null || state_full
   [ "$ACTION" = plan ] && finish success
   if [ -n "$PLAN_UUID" ]; then
     pj="${JOB_DIR%/*}/$PLAN_UUID/ap_judgment"
@@ -4419,7 +4436,7 @@ if [ "$MODE" = apply ]; then
     fi
     if ! cmp -s "$pj" "$JOB_DIR/ap_judgment"; then
       JOB[plan_changed]="plan: $(tr '\n' ',' < "$pj" | sed 's/,$//'); now: $(tr '\n' ',' < "$JOB_DIR/ap_judgment" | sed 's/,$//')"
-      JOB[error]=plan_changed JOB[message]="the settings changed since the plan $PLAN_UUID: the nodes to restart differ (${JOB[plan_changed]}; levels 0 none, 2 node restart, 4 full restart)"
+      JOB[error]=plan_changed JOB[message]="the settings changed since the plan $PLAN_UUID: the changed files and keys differ (${JOB[plan_changed]}; each is <host> <file> <key>)"
       JOB[error_action]=$(action_for plan_changed); finish fail
     fi
   fi
@@ -4430,11 +4447,12 @@ if [ "$MODE" = apply ]; then
     JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, then the others)"
     JOB[error_action]=$(action_for confirm_full_restart); finish fail
   fi
-  if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 2 ] && [ "$CONFIRM_NODE" != 1 ]; then
-    local_r=""; for h in $(existing_order); do [ "${AP_LEVEL[$h]}" -ge 2 ] && local_r+="${local_r:+, }$h"; done
-    JOB[error]=confirm_node_restart; JOB[message]="these nodes restart one by one (the master keeps running): $local_r"
-    JOB[error_action]=$(action_for confirm_node_restart); finish fail
-  fi
+  # disabled: apply always does a full restart (no node restart to confirm)
+  # if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 2 ] && [ "$CONFIRM_NODE" != 1 ]; then
+  #   local_r=""; for h in $(existing_order); do [ "${AP_LEVEL[$h]}" -ge 2 ] && local_r+="${local_r:+, }$h"; done
+  #   JOB[error]=confirm_node_restart; JOB[message]="these nodes restart one by one (the master keeps running): $local_r"
+  #   JOB[error_action]=$(action_for confirm_node_restart); finish fail
+  # fi
 else
 name_check
 archive_check
