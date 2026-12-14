@@ -235,6 +235,11 @@ job_write() {   # swapped in only when the whole file was written (a full disk k
     rm -f "$tmp"
     [ "$try" = 1 ] && state_full
   done
+  # a folder made read-only still lets the existing file be written over: the state goes there directly (not on a full
+  # disk, where a half-written file would replace the last good state)
+  if [ ! -w "$JOB_DIR" ] && [ -w "$JOB_DIR/job" ]; then
+    { for k in "${!JOB[@]}"; do printf '%s=%s\n' "$k" "$(one_line "${JOB[$k]}")"; done; } > "$JOB_DIR/job" 2>/dev/null && return 0
+  fi
   return 1
 }
 job_set() { JOB[$1]=$2; job_write; }
@@ -255,6 +260,12 @@ steps_write() {
     rm -f "$tmp"
     [ "$try" = 1 ] && state_full
   done
+  if [ ! -w "$JOB_DIR" ] && [ -w "$JOB_DIR/steps" ]; then
+    { for i in "${!S_ID[@]}"; do
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$((i + 1))" "${S_ID[$i]}" "${S_TITLE[$i]}" "${S_NODE[$i]}" "${S_DB[$i]}" \
+          "${S_STATE[$i]}" "$(one_line "${S_DETAIL[$i]}")" "${S_STAGE[$i]:-}"
+      done; } > "$JOB_DIR/steps" 2>/dev/null && return 0
+  fi
   return 1
 }
 step_add() { S_STAGE+=("$1"); S_ID+=("$2"); S_TITLE+=("$3"); S_NODE+=("$4"); S_DB+=("$5"); S_STATE+=(pending); S_DETAIL+=(""); }
