@@ -4655,7 +4655,7 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	}
       else
 	{
-	  response["plan_error"] = "the plan file cannot be parsed: " + r.getFormattedErrorMessages ().substr (0, 200);
+	  response["plan_error"] = "the plan file cannot be parsed: " + r.getFormatedErrorMessages ().substr (0, 200);
 	}
     }
   else if (plan_there)
