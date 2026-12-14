@@ -3174,6 +3174,18 @@ ha_force_unlock (Json::Value &request, Json::Value &response)
       response["error"] = "job_running";
       return fail_resp (response, "the job is still running: " + uuid + " (cancel it and wait for its end first)");
     }
+  /* M17: a rollback or cleanup of this job that is starting (its reservation line, under a minute old) */
+  {
+    string lc, w, lu, la;
+    read_file (root + "/lock", &lc);
+    std::istringstream ls (lc);
+    ls >> w >> lu >> la;
+    if (w == "starting" && lu == uuid && time (NULL) - atol (la.c_str ()) < 60)
+      {
+	response["error"] = "job_running";
+	return fail_resp (response, "a rollback or cleanup of this job is starting: " + uuid + " (wait for it)");
+      }
+  }
   if (req_str (request, "confirm") != "yes")
     {
       response["error"] = "confirm_required";

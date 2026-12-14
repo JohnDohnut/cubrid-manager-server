@@ -2295,6 +2295,11 @@ rb_check_ha() {
       fi
       partial=1
     fi
+    # M19: no record of the node's HA when the job started, and the job did not stop or restart it: a warning only
+    if [ -z "$bf" ] && ! rb_touched "$h"; then
+      ha_live "$h" || { RB_HA_WARN+="${RB_HA_WARN:+; }$h: HA does not run now ($HA_LIVE_NOTE); its HA state when the job started was not recorded, and the job did not stop or restart it there"; RB_HA_WARN_NODES+="${RB_HA_WARN_NODES:+ }$h"; }
+      continue
+    fi
     live=1
     for i in $(seq 1 13); do ha_live "$h" && { live=0; break; }; [ "$i" = 13 ] || sleep 5; done
     [ $live = 0 ] && continue
@@ -3478,6 +3483,8 @@ rollback_all() {
   # nodes whose connection broke under a command (this run or the job being undone): checked before their first undo
   local lost_before=${JOB[lost_nodes]:-}
   [ "$CONVERT_LAST" -gt 0 ] || CONVERT_LAST=$(awk -F'\t' '$1 == "C" { v = $2 } END { print v + 0 }' "$UNDO")
+  # M15: the C line could not be written: the job file says where the promotion ended too
+  [ "$CONVERT_LAST" -gt 0 ] || { [[ ${JOB[convert_last]:-} =~ ^[0-9]+$ ]] && CONVERT_LAST=${JOB[convert_last]}; }
   mapfile -t lines < <(grep '^U' "$UNDO")
   local i
   for (( i=${#lines[@]}-1; i>=0; i-- )); do
@@ -4408,7 +4415,7 @@ for i in "${!S_ID[@]}"; do
     step_set "$i" done
     rec_hashes "$((i + 1))"
     if [ "${S_ID[$i]}" = convert_start_others ]; then
-      JOB[convert_done]=1; CONVERT_LAST=$((i + 1)); job_write
+      JOB[convert_done]=1 JOB[convert_last]=$((i + 1)); CONVERT_LAST=$((i + 1)); job_write
       printf 'C\t%s\n' "$CONVERT_LAST" >> "$UNDO" || UNDO_FAILED=1
     fi
     continue
