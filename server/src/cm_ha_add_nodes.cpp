@@ -3452,6 +3452,16 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       if (apply)
 	{
 	  args.insert (args.end (), { "--mode", "apply" });
+	  /* row 282: a run held to the plan the user saw (refused as plan_changed when its judgment differs) */
+	  string pu = req_str (request, "plan_uuid");
+	  if (!pu.empty ())
+	    {
+	      if (!valid_uuid (pu) || action != "run")
+		{
+		  return give_up ("invalid plan_uuid (the uuid of a plan, with action run)");
+		}
+	      args.insert (args.end (), { "--plan-uuid", pu });
+	    }
 	  const Json::Value &ck = request["changed_keys"];
 	  if (!ck.isNull () && !ck.isArray ())
 	    {
@@ -4485,6 +4495,13 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
      that did not get through between the nodes ("<from> -> <to> <proto> <port> (...); ..."), and a port test listener
      that could not be stopped */
   response["self_started"] = job["self_started"];
+  /* M07: a cancel that came when only tidying was left (not taken); row 272: a settings apply with nothing to restart
+     (only the copies of the applied settings were kept); row 282: how the judgment differed from the plan; M03: nodes
+     where what runs besides HA changed since the plan */
+  response["cancel_ignored"] = job["cancel_ignored"];
+  response["apply_none"] = job["apply_none"];
+  response["plan_changed"] = job["plan_changed"];
+  response["fr_changed"] = job["fr_changed"];
   /* master_start_stalled: the node that became master or to-be-master while the old master waited ("<host> <state>
      <time>"), the nodes started with it that were stopped, and those whose stop failed (their HA may still run) */
   response["stalled_takeover"] = job["stalled_takeover"];

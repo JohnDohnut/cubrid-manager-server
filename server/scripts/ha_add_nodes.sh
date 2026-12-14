@@ -128,7 +128,7 @@ CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300 MODE=add CONFIRM_NODE=0 CHANGED_ARG=()
-CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
+CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0 PLAN_UUID=""
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -169,6 +169,7 @@ while [ $# -gt 0 ]; do
     --confirm-node-restart) CONFIRM_NODE=1; shift ;;
     --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
     --overwrite-changed) OVERWRITE_CHANGED=1; shift ;;
+    --plan-uuid) PLAN_UUID=$2; [[ $PLAN_UUID =~ ^[0-9a-f]{24}$ ]] || { echo "$PROG: bad --plan-uuid" >&2; exit 2; }; shift 2 ;;
     --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -1415,6 +1416,7 @@ action_for() {
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
+    plan_changed) echo "Open the plan again (the settings or the nodes changed since): check what each node does now, then run with the new plan" ;;
     port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
     cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
@@ -4354,7 +4356,23 @@ if [ "$MODE" = apply ]; then
   if [ "$AP_OVERALL" = 9 ]; then
     JOB[error]=config_change_refused; JOB[message]=$AP_REFUSE_MSG; JOB[error_action]=$(action_for config_change_refused); finish fail
   fi
+  # row 282: the judgment per node ("<host> <level>"), so a run can be held to the plan the user saw (--plan-uuid)
+  for h in $(existing_order); do printf '%s %s\n' "$h" "${AP_LEVEL[$h]:-0}"; done | sort > "$JOB_DIR/ap_judgment" 2>/dev/null || state_full
   [ "$ACTION" = plan ] && finish success
+  if [ -n "$PLAN_UUID" ]; then
+    pj="${JOB_DIR%/*}/$PLAN_UUID/ap_judgment"
+    if [ ! -f "$pj" ]; then
+      JOB[error]=plan_changed JOB[message]="the plan $PLAN_UUID has no judgment to compare with (it is not a settings apply plan of this host, or it is gone)"
+      JOB[error_action]=$(action_for plan_changed); finish fail
+    fi
+    if ! cmp -s "$pj" "$JOB_DIR/ap_judgment"; then
+      JOB[plan_changed]="plan: $(tr '\n' ',' < "$pj" | sed 's/,$//'); now: $(tr '\n' ',' < "$JOB_DIR/ap_judgment" | sed 's/,$//')"
+      JOB[error]=plan_changed JOB[message]="the settings changed since the plan $PLAN_UUID: the nodes to restart differ (${JOB[plan_changed]}; levels 0 none, 2 node restart, 4 full restart)"
+      JOB[error_action]=$(action_for plan_changed); finish fail
+    fi
+  fi
+  # row 272: nothing needs a restart: the run only keeps the copies of the applied settings (apply_none)
+  [ "$AP_OVERALL" = 0 ] && { JOB[apply_none]=yes; job_write; }
   if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 4 ] && [ "$CONFIRM_FULL" != 1 ]; then
     JOB[error]=confirm_full_restart
     JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, then the others)"
