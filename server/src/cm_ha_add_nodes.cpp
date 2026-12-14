@@ -3578,11 +3578,6 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	{
 	  args.push_back ("--rollback-convert");
 	}
-      /* rollback: put back the copies from before the job also over files changed after it (changed_after_job) */
-      if (req_str (request, "overwrite_changed") == "yes")
-	{
-	  args.push_back ("--overwrite-changed");
-	}
       if (req_str (request, "start_ha", "yes") == "no")
 	{
 	  args.push_back ("--no-start-ha");
@@ -3631,6 +3626,12 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	    {
 	      args.push_back (line);
 	    }
+	}
+      /* rollback: put back the copies from before the job also over files changed after it (changed_after_job);
+	 for this request only, never saved with the job's arguments */
+      if (action == "rollback" && req_str (request, "overwrite_changed") == "yes")
+	{
+	  args.push_back ("--overwrite-changed");
 	}
       /* rollback without nodes that are gone for good (confirmed by the user): their undo lines are left, listed as
          abandoned; no login is made to them */
