@@ -2300,13 +2300,16 @@ rb_check_ha() {
 # old master last; the same stop as the full restart, the manager keeps running): a running cub_master keeps the names and the log
 # copies it started with, and a reload does not drop them. Then the old master starts first (with the next node
 # right after it, as it may wait for one); when it does not become active nothing more is started.
+# M02: the node and command a group_start (rollback) failed on; the undo line itself is the old master's
+GS_FAIL_NODE="" GS_FAIL_CMD=""
+gs_failed() { GS_FAIL_NODE=${1:-${LAST_ACTION%% *}} GS_FAIL_CMD="${LAST_ACTION#* } ${LAST_ARGS}"; }
 group_start() {
   local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o
   IFS=, read -ra dbs <<< "$2"
   shift 2
   specs=()
   for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
-  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (remove this job's lock with force_unlock first, then start it by hand from the node that has the newest data)"; return 1; fi
+  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (remove this job's lock with force_unlock first, then start it by hand from the node that has the newest data)"; GS_FAIL_NODE=${1%%/*} GS_FAIL_CMD="group_start"; return 1; fi
   # skipped only when the status surely shows no HA there; no answer stops it anyway (down is idempotent)
   ha_surely_off() { on_node "$1" 60 0 hb_status; [ "$RC" = 0 ] && [[ $OUT != *"HA-Node Info"* ]]; }
   mh=${specs[0]%%/*}
@@ -2318,29 +2321,29 @@ group_start() {
   for (( i=${#specs[@]}-1; i>=0; i-- )); do
     IFS=/ read -r h b m g o <<< "${specs[$i]}"
     ha_surely_off "$h" && continue
-    on_node "$h" 900 0 down ${o//,/ } || return 1
+    on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
   done
-  on_node "$mh" 60 0 ha_start_bg "$bgtag" || return 1
+  on_node "$mh" 60 0 ha_start_bg "$bgtag" || { gs_failed; return 1; }
   bgs+=("$mh")
   for (( i=1; i<${#specs[@]}; i++ )); do
     h=${specs[$i]%%/*}
     sleep 2
-    on_node "$h" 60 0 ha_start_bg "$bgtag" || return 1
+    on_node "$h" 60 0 ha_start_bg "$bgtag" || { gs_failed; return 1; }
     bgs+=("$h")
     break
   done
   FR_MASTER_BGTAG=$bgtag
   FR_ALSO_WATCH=(); for s in "${specs[@]:1}"; do h=${s%%/*}; [[ " ${bgs[*]} " == *" $h "* ]] || FR_ALSO_WATCH+=("$h"); done
-  fr_wait_master "$idle" "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || return 1
+  fr_wait_master "$idle" "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || { GS_FAIL_NODE=$mh GS_FAIL_CMD="wait for active"; return 1; }
   JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
   for s in "${specs[@]}"; do
     h=${s%%/*}
-    if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || return 1
+    if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || { gs_failed; return 1; }
     else
-      ha_state "$h"; case $? in 1) on_node "$h" 600 0 ha_start || return 1 ;; 2) return 1 ;; esac
+      ha_state "$h"; case $? in 1) on_node "$h" 600 0 ha_start || { gs_failed; return 1; } ;; 2) gs_failed "$h"; return 1 ;; esac
     fi
     IFS=/ read -r _ b m g o <<< "$s"
-    on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ } || return 1
+    on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ } || { gs_failed; return 1; }
   done
   return 0
 }
@@ -3485,19 +3488,22 @@ rollback_all() {
       ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
       [ -n "$ud" ] || ud=$(out_cause "$OUT")
       ud=$(one_line "$ud" | cut -c1-300)
+      # M02: group_start acts on every node; the node it failed on is the one to look at (not the old master's line)
+      local fh=$h fcmd="$kind ${args//$'\t'/ }"
+      if [ "$kind" = group_start ] && [ -n "$GS_FAIL_NODE" ]; then fh=$GS_FAIL_NODE fcmd="group_start: $GS_FAIL_CMD"; fi
       # what failed, for the report (rollback_incomplete): the first failure is the one shown with its node
-      RB_FAILS+="${RB_FAILS:+; }$h: $kind ${args//$'\t'/ } (${ud:-no output})"
-      [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$h RB_FAIL_CMD="$kind ${args//$'\t'/ }" RB_FAIL_OUT=$ud; }
+      RB_FAILS+="${RB_FAILS:+; }$fh: $fcmd (${ud:-no output})"
+      [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$fh RB_FAIL_CMD=$fcmd RB_FAIL_OUT=$ud; }
       unrestored+="$h $kind ${args//$'\t'/ };"
       if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
-        [[ " ${JOB[lost_nodes]:-} " == *" $h "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$h"
+        [[ " ${JOB[lost_nodes]:-} " == *" $fh "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$fh"
         JOB[lost_actions]+="${LAST_ACTION} ${LAST_ARGS};"
       fi
       if [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
-        blocked=1; dead[$h]="no answer to an earlier undo"
-        RB_NOTE="undoing stopped on $h: $kind did not finish in time or the connection broke"
-        RB_BLOCK_NODE=$h RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}"
-      elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"
+        blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
+        RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
+        RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}"
+      elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
       else
         # the undo forms are idempotent: a stop that fails means something still runs there, and the node's later
         # lines (remove, clear, move_back) would act under it
@@ -3505,7 +3511,8 @@ rollback_all() {
       fi
       # any other failure is only marked: the node's later lines (the setting files above all) still run
       if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$(one_line "$OUT")"; fi
-      log "could not undo on $h: $kind $args ($OUT)"
+      log "could not undo on $fh: $fcmd ($OUT)"
+      GS_FAIL_NODE="" GS_FAIL_CMD=""
     fi
   done
   JOB[unrestored]=$unrestored
