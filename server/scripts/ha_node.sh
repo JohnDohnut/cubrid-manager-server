@@ -639,6 +639,8 @@ node_ha_start_bg() {
   f=$(hb_start_file "$1")
   mkdir -p "$CUBRID/tmp" || return 1
   rm -f "$f.out" "$f.rc"
+  # M08: its end is read from these files: they must be writable before anything starts
+  { : > "$f.out" && : > "$f.rc" && rm -f "$f.rc"; } 2>/dev/null || { echo "cannot write $f.out and $f.rc"; rm -f "$f.out" "$f.rc"; return 1; }
   setsid bash -c 'cubrid heartbeat start > "$1.out" 2>&1 < /dev/null; echo $? > "$1.rc"' _ "$f" </dev/null >/dev/null 2>&1 &
   echo "STARTED $!"
 }

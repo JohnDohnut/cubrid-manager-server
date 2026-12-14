@@ -2125,7 +2125,9 @@ bg_result() {
   while :; do
     on_node "$h" 60 0 ha_start_result "$tag"; local rc=$RC
     [ "$OUT" = RUNNING ] || return $rc
-    [ "$(epoch)" -lt "$end" ] || { OUT="cubrid heartbeat start still runs after 300 s"; return 1; }
+    # M08: still running after 300 s: it may go on, like a command that did not answer (no_response: nothing is undone
+    # on top of it, the rollback checks it first)
+    [ "$(epoch)" -lt "$end" ] || { OUT="cubrid heartbeat start still runs after 300 s"; TIMED_OUT=1 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag; return 1; }
     sleep 2
   done
 }
