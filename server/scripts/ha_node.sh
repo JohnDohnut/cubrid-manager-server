@@ -497,11 +497,11 @@ node_used_bytes() {
 # the nearest folder of a path that exists (the path itself when it exists)
 existing_ancestor() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done; printf '%s' "$p"; }
 
-node_writable() {   # node writable <path>... : "OK <path> <free bytes>" or "NO <path> <folder that is not writable>"
+node_writable() {   # node writable <path>... : "OK <path> <free bytes> <its filesystem's mount point>" or "NO <path> <folder that is not writable>"
   local p a
   for p in "$@"; do
     a=$(existing_ancestor "$p")
-    if [ -d "$a" ] && [ -w "$a" ]; then echo "OK $p $(df -Pk "$a" 2>/dev/null | awk 'NR == 2 { print $4 * 1024 }')"
+    if [ -d "$a" ] && [ -w "$a" ]; then echo "OK $p $(df -Pk "$a" 2>/dev/null | awk 'NR == 2 { print $4 * 1024, $6 }')"
     else echo "NO $p $a"
     fi
   done

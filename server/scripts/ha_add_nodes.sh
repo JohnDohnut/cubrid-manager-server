@@ -1523,12 +1523,30 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     fail not_writable "$h cannot write: $(printf '%s\n' "$wout" | awk '$1 == "NO" { printf "%s (%s is not writable) ", $2, $3 }')"
     return 1
   fi
-  # room: the backup arrives, then the restore writes about the same again
-  need=$(( ${JOB[backup_bytes]:-0} ))
-  p=$(printf '%s\n' "$wout" | awk -v r="$r" '$1 == "OK" && $2 == r { print $3 }')
-  if [ "${p:-0}" -le "$need" ]; then
-    pf_note "$h" "$r" no_room "${p:-0} bytes free, about $need needed"
-    fail no_room "$h: not enough room for the backup under $r (${p:-0} bytes free, about $need needed)"
+  # room (U08): what lands on each filesystem of the node: the backup in r, each database restored (about its volume
+  # folder's size here) in its volume and log folders, and the copy of the master's active log in the replication log
+  # folder. Folders on one filesystem add up (the backup and the restored database are there together until S21)
+  local -A fs_need=() fs_free=() fs_what=()
+  pf_room_add() {   # <path> <bytes> <what>
+    local f m
+    read -r f m <<< "$(printf '%s\n' "$wout" | awk -v p="$1" '$1 == "OK" && $2 == p { print $3, $4; exit }')"
+    [ -n "$m" ] || return 0
+    fs_need[$m]=$(( ${fs_need[$m]:-0} + $2 )); fs_free[$m]=$f; fs_what[$m]+="${fs_what[$m]:+, }$3"
+  }
+  pf_room_add "$r" "${JOB[backup_bytes]:-0}" "the backup"
+  local lg=0
+  for db in "${D[@]}"; do
+    pf_room_add "${NV[$h/$db]}" "${DB_BYTES[$db]:-0}" "$db restored"
+    lg=$(stat -c %s "${DB_LOG[$db]}/${db}_lgat" 2>/dev/null || echo 0)
+    pf_room_add "${N_HOME[$h]}" "$lg" "the copy of $db's active log"
+  done
+  local m roomb=""
+  for m in "${!fs_need[@]}"; do
+    [ "${fs_free[$m]:-0}" -gt "${fs_need[$m]}" ] || roomb+="$m: ${fs_free[$m]:-0} bytes free, about ${fs_need[$m]} needed (${fs_what[$m]}); "
+  done
+  if [ -n "$roomb" ]; then
+    pf_note "$h" "$r" no_room "${roomb%; }"
+    fail no_room "$h: not enough room: ${roomb%; }"
     return 1
   fi
   # a small transfer into a folder of its own, removed again
