@@ -518,6 +518,9 @@ send_file() {
 }
 
 kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1; }
+# mode_is <mode output> <db> <state>: the line "<db> <state>" of the node's mode answer, exactly (M05: "log active" is
+# not "applog active")
+mode_is() { printf '%s\n' "$1" | grep -qxF "$2 $3"; }
 
 # ------------------------------------------------ undo log
 
@@ -646,9 +649,9 @@ st_precheck() {
       read -ra D <<< "$(kv "$OUT" HA_DB_LIST | tr ',:' '  ')"
       [ ${#D[@]} -ge 1 ] || { fail precheck_failed "ha_db_list is empty"; return 1; }
       on_node "$L" 120 0 mode "${D[@]}" || { fail precheck_failed "cannot read the HA mode of ${D[*]} here: $(call_why)"; return 1; }
-      if [[ $OUT == *" standby"* ]]; then LOCAL_STATE=slave; else LOCAL_STATE=master; fi
+      if printf '%s\n' "$OUT" | grep -qE '^[^ ]+ standby$'; then LOCAL_STATE=slave; else LOCAL_STATE=master; fi
       for db in "${D[@]}"; do
-        if [[ $LOCAL_STATE = master && $OUT != *"$db active"* ]]; then
+        if [[ $LOCAL_STATE = master ]] && ! mode_is "$OUT" "$db" active; then
           fail master_not_active "$db is not the active master here: $(printf '%s\n' "$OUT" | grep "^$db ")"; return 1
         fi
       done
@@ -669,7 +672,7 @@ st_precheck() {
     SRC_STATE=$LOCAL_STATE
     on_node "$L" 120 0 mode "${D[@]}" || { fail precheck_failed "cannot read the HA mode of ${D[*]} here: $(call_why)"; return 1; }
     for db in "${D[@]}"; do
-      [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$db is not running as standby here (the backup source): $(printf '%s\n' "$OUT" | grep "^$db ")"; return 1; }
+      mode_is "$OUT" "$db" standby || { fail precheck_failed "$db is not running as standby here (the backup source): $(printf '%s\n' "$OUT" | grep "^$db ")"; return 1; }
     done
     on_node "$L" 60 0 hb_status || { fail precheck_failed "cannot read the heartbeat status here (to find the master): $(call_why)"; return 1; }
     MASTER_HOST=$(printf '%s\n' "$OUT" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority [0-9]*, state master).*/\1/p' | head -1)
@@ -1293,9 +1296,9 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     on_node "$h" 120 0 mode "${D[@]}" || { fail precheck_failed "$h: cannot read the HA mode of ${D[*]}: $(call_why)"; return 1; }
     for db in "${D[@]}"; do
       if [ "$h" = "$MASTER_HOST" ]; then
-        [[ $OUT == *"$db active"* ]] || { fail master_not_active "$h: $db is not the active master ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
+        mode_is "$OUT" "$db" active || { fail master_not_active "$h: $db is not the active master ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
       else
-        [[ $OUT == *"$db standby"* ]] || { fail precheck_failed "$h: $db is not standby ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
+        mode_is "$OUT" "$db" standby || { fail precheck_failed "$h: $db is not standby ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
       fi
     done
     N_COPYBASE[$h]=$(kv "$info" HA_COPY_LOG_BASE); N_COPYBASE[$h]=${N_COPYBASE[$h]:-${N_CUBDB[$h]}}
@@ -1675,7 +1678,7 @@ st_convert_verify() {
     fi
     cnote=""
     still=()
-    for db in "${waiting[@]}"; do [[ $OUT == *"$db active"* ]] || still+=("$db"); done
+    for db in "${waiting[@]}"; do mode_is "$OUT" "$db" active || still+=("$db"); done
     waiting=("${still[@]}")
     if [ ${#waiting[@]} -eq 0 ]; then
       JOB[downtime_sec]=$(( $(epoch) - ${JOB[down_at]} )); job_write
@@ -2010,12 +2013,12 @@ wait_active() {
       m=$(cat "$f.m" 2>/dev/null); hs=$(cat "$f.h" 2>/dev/null); hrc=$(cat "$f.rc" 2>/dev/null); rm -f "$f".*
     else
       on_node "$h" 120 0 mode "$@"; m=$OUT
-      waiting=(); for db in "$@"; do [[ $m == *"$db active"* ]] || waiting+=("$db"); done
+      waiting=(); for db in "$@"; do mode_is "$m" "$db" active || waiting+=("$db"); done
       [ ${#waiting[@]} -eq 0 ] && { rm -f "$f"; return 0; }
       on_node "$h" 60 0 hb_status; hs=$OUT hrc=$RC
     fi
     waiting=()
-    for db in "$@"; do [[ $m == *"$db active"* ]] || waiting+=("$db"); done
+    for db in "$@"; do mode_is "$m" "$db" active || waiting+=("$db"); done
     [ ${#waiting[@]} -eq 0 ] && { rm -f "$f"; return 0; }
     if [ "$hrc" = 0 ]; then
       snap=$(printf '%s\n%s\n' "$m" "$hs" | grep -E 'HA-Node Info|Node |Server |Copylogdb |Applylogdb | (active|standby|to-be-active|maintenance|unknown|idle)' | sed 's/pid [0-9]*, //')
@@ -2679,7 +2682,7 @@ st_verify() {   # <no> <host>: standby, and a log copy from every other ha_node_
     missing=()
     if ! on_node "$h" 120 0 mode "${D[@]}"; then missing+=("cannot read the HA mode of ${D[*]}: $(call_why)")
     else
-      for db in "${D[@]}"; do [[ $OUT == *"$db standby"* ]] || missing+=("$db not standby"); done
+      for db in "${D[@]}"; do mode_is "$OUT" "$db" standby || missing+=("$db not standby"); done
     fi
     if [ ${#missing[@]} -eq 0 ]; then
       if ! on_node "$h" 60 0 hb_status; then missing+=("cannot read the heartbeat status: $(call_why)")
