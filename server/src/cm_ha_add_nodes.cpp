@@ -1532,6 +1532,7 @@ namespace
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
       { "ssh_failed", "See the message and the node's sshd log." },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
+      { "abandon_node_unchecked", "The node's name does not resolve on this server, so nothing could tell whether it is gone. Check it from another machine; if it is gone for good, roll back again with confirm_abandon_unchecked=yes." },
       { "job_dir_no_room", "Free room on the disk of $CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), then try again." },
       { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
       { "lock_owner_unreachable", "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty $CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid." },
@@ -3781,13 +3782,19 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 		    }
 		}
 	    }
+	  bool unresolved = false;
 	  for (const string &port : { sport, std::to_string (sco.iCMS_port) })
 	    {
 	      struct addrinfo hints, *ai = NULL;
 	      memset (&hints, 0, sizeof (hints));
 	      hints.ai_socktype = SOCK_STREAM;
-	      if (!valid_port (port) || getaddrinfo (addr.c_str (), port.c_str (), &hints, &ai) != 0 || ai == NULL)
+	      if (!valid_port (port))
 		{
+		  continue;
+		}
+	      if (getaddrinfo (addr.c_str (), port.c_str (), &hints, &ai) != 0 || ai == NULL)
+		{
+		  unresolved = true;
 		  continue;
 		}
 	      int r = tcp_probe (ai, 3000);
@@ -3797,6 +3804,12 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 		  answered += (answered.empty () ? "" : ", ") + string ("port ") + port
 			      + (r == 0 ? " accepts connections" : " refuses connections");
 		}
+	    }
+	  /* row 315 (M48): a name that does not resolve here was not tried at all: only on the user's word */
+	  if (answered.empty () && unresolved && req_str (request, "confirm_abandon_unchecked") != "yes")
+	    {
+	      return give_up_code ("abandon_node_unchecked", h + " does not resolve on this server, so it could not be tried "
+				   "on the network; if it is gone for good, give confirm_abandon_unchecked=yes");
 	    }
 	  if (!answered.empty ())
 	    {
@@ -4626,7 +4639,11 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["step_node"] = cur > 0 ? steps[cur - 1]["node"] : Json::Value ("");
   response["step_db"] = cur > 0 ? steps[cur - 1]["db"] : Json::Value ("");
 
+  /* row 372: a plan or log that is there but cannot be read or parsed is said (plan_error, log_error), not left out */
   string plan;
+  struct stat pst;
+  bool plan_there = stat ((dir + "/plan").c_str (), &pst) == 0;
+  response["plan_error"] = "";
   if (read_file (dir + "/plan", &plan))
     {
       Json::Value pv;
@@ -4636,10 +4653,23 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	  response["plan"] = pv;
 	  response["nodes"] = pv["nodes"];
 	}
+      else
+	{
+	  response["plan_error"] = "the plan file cannot be parsed: " + r.getFormattedErrorMessages ().substr (0, 200);
+	}
+    }
+  else if (plan_there)
+    {
+      response["plan_error"] = string ("the plan file cannot be read: ") + strerror (errno);
     }
 
   string log;
-  read_file (dir + "/log", &log);
+  struct stat lst;
+  response["log_error"] = "";
+  if (!read_file (dir + "/log", &log) && stat ((dir + "/log").c_str (), &lst) == 0)
+    {
+      response["log_error"] = string ("the log cannot be read: ") + strerror (errno);
+    }
   unsigned long long offset = strtoull (off_s.c_str (), NULL, 10);
   if (offset > log.size ())
     {

@@ -1417,6 +1417,7 @@ action_for() {
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
     plan_changed) echo "Open the plan again (the settings or the nodes changed since): check what each node does now, then run with the new plan" ;;
+    abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
     port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
     cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
@@ -4243,6 +4244,25 @@ if [ "$ACTION" = rollback ]; then
   CLEAR_STALE=1
   if ! group_lock take; then GL_SKIP_FREE=1; JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; fi
   if [ ${#ABANDON[@]} -gt 0 ]; then
+    # M48: an abandoned node that another node of the job still reaches (its ssh or manager port answers or refuses)
+    # is not gone: only this server lost it. Refused before anything is undone
+    reached=""
+    for x in "${ABANDON[@]}"; do
+      ap=22
+      for i in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$i]}" = "$x" ] && ap=${NEW_PORT[$i]}; done
+      for i in "${!EX_HOST[@]}"; do [ "${EX_HOST[$i]}" = "$x" ] && ap=${EX_PORT[$i]}; done
+      for y in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+        is_abandoned "$y" && continue
+        for port in $ap ${CMS_PORT:-}; do
+          on_node "$y" 30 0 port_probe "$x" "$port" - "$TAG-abandon" || continue
+          if [[ $OUT == *"TCP ok"* || $OUT == *"refused"* ]]; then reached="$y reaches $x (port $port)"; break 3; fi
+        done
+      done
+    done
+    if [ -n "$reached" ]; then
+      JOB[error]=abandon_node_alive JOB[message]="$reached, so it is not gone (only this server does not reach it)"
+      JOB[error_action]=$(action_for abandon_node_alive); finish fail
+    fi
     JOB[abandoned_nodes]="${ABANDON[*]}"
     # lost-node checks of an abandoned node are dropped (nothing can be asked there)
     ln="" en=""
