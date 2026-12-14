@@ -703,6 +703,8 @@ st_precheck() {
     NODE_LIST="$HA_GROUP@$L"; REPLICA_LIST=""; SYNC_MODE=sync
     OTHERS_UP=() SINGLES=()
     for x in "${UP_BEFORE[@]}"; do [[ " ${D[*]} " == *" $x "* ]] || OTHERS_UP+=("$x"); done
+    # row 114: a databases.txt that cannot be read is the cause here, not a later check
+    [ -r "$dbtxt" ] || { fail precheck_failed "cannot read $dbtxt"; return 1; }
     while read -r x _; do
       [ -n "$x" ] && [[ $x != \#* ]] && [[ " ${D[*]} " != *" $x "* ]] && [[ " ${SINGLES[*]} " != *" $x "* ]] && SINGLES+=("$x")
     done < "$dbtxt"
@@ -772,9 +774,13 @@ st_precheck() {
   JOB[backup_bytes]=$need
   # a closer estimate of each backup: the used data pages (the backup source is this server)
   local w
+  # row 115: an estimate that could not be read is said (the plan shows only the upper bound for that database)
   if on_node "$L" 300 0 used_bytes "${D[@]}"; then
     while read -r w db sz; do [ "$w" = USED ] && [[ $sz =~ ^[0-9]+$ ]] && DB_EST[$db]=$sz; done <<< "$OUT"
   fi
+  local noest=()
+  for db in "${D[@]}"; do [ -n "${DB_EST[$db]:-}" ] || noest+=("$db"); done
+  [ ${#noest[@]} -eq 0 ] || WARN+=("the used size of ${noest[*]} could not be read (cubrid spacedb): the plan shows only the size of the volume folder")
   [ "${free:-0}" -gt "$need" ] || { fail no_room "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
   for i in "${!EX_HOST[@]}"; do NODE_LOCAL[${EX_HOST[$i]}]=0; done
   for i in "${!NEW_HOST[@]}"; do NODE_LOCAL[${NEW_HOST[$i]}]=0; done
@@ -1115,7 +1121,12 @@ earlier_busy() {
       [ "$eh" = "$h" ] || continue
       read -ra av <<< "$rest"
       on_node "$h" 60 0 busy "$act" "${av[@]}"
-      if [ "$RC" -ne 0 ] && [ "$NO_RESULT" = 0 ]; then
+      # row 128: no answer is not "it no longer runs"
+      if [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ]; then
+        fail precheck_failed "$h: cannot check whether $act from the stopped job ${d##*/} still runs there: $(call_why)"
+        return 1
+      fi
+      if [ "$RC" -ne 0 ]; then
         fail earlier_command_running "$h: $act from the stopped job ${d##*/} still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)"
         return 1
       fi
@@ -1260,9 +1271,14 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   local h=$1 kind=$2 role=$3 db
   if [ "${NODE_LOCAL[$h]:-0}" != 1 ]; then node_login_check "$h" || return 1; earlier_busy "$h" || return 1; fi
   if ! on_node "$h" 60 0 info; then
-    local code
-    code=$(sed -n 's/^cm_ssh: \([a-z_]*\):.*/\1/p' <<< "$OUT")
-    fail "${code:-unreachable}" "$h: $OUT"
+    # row 129 (M33): the cause from the call itself (no "cm_ssh:" line is made anywhere): no answer in time, the host
+    # gone, an ssh failure, or the node script's own error
+    local code=precheck_failed
+    if [ "$TIMED_OUT" = 1 ]; then code=no_answer
+    elif [ "$CONN_LOST" = 1 ]; then code=unreachable
+    elif [ "$NO_RESULT" = 1 ]; then code=ssh_failed
+    fi
+    fail "$code" "$h: $(call_why)"
     return 1
   fi
   NODE_INFO[$h]=$OUT
