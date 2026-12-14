@@ -2813,7 +2813,15 @@ repl_verify() {
   local h=$1 db=$2 dir end me ce cd ad af ar why pids pids0 restarts=0 stable_since from info
   dir="${N_HOME[$h]:-${N_COPYBASE[$h]}}/${db}_$MASTER_HOST"
   TARGET_LSA="" SCAN_NOTE="" REPL_INFO=""
-  pids0=$(repl_pids "$h" "$db")
+  # M13: the replication processes may appear a moment after HA started: asked again for 30 s before the verdict
+  local t30=$(( $(epoch) + 30 ))
+  while :; do
+    pids0=$(repl_pids "$h" "$db")
+    [ "$pids0" != fail ] && [[ $pids0 != *none* ]] && break
+    [ "$(epoch)" -lt "$t30" ] || break
+    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+    sleep 3
+  done
   if [ "$pids0" = fail ]; then
     why="the heartbeat status of $h gave no answer"
     repl_put "$h" "$db" no "$why"; fail repl_not_verified "$h: $why"; return 1
@@ -2910,16 +2918,28 @@ st_nodes_seen() {
   done
 }
 
-st_verify_existing() {   # every existing node copies the new slaves' logs
-  local h db x
-  [ ${#NEW_SLAVES[@]} -eq 0 ] && return 0
-  for h in "$L" "${EX_HOST[@]}"; do
-    on_node "$h" 60 0 hb_status || { fail verify_failed "$h: cannot read the heartbeat status: $(call_why)"; return 1; }
-    for db in "${D[@]}"; do
-      for x in "${NEW_SLAVES[@]}"; do
-        [[ $OUT == *"Copylogdb $db@$x:"* ]] || { fail verify_failed "$h: no copy of $db from $x"; return 1; }
-      done
+st_verify_existing() {   # every existing node copies the new slaves' logs, and its databases are in their mode
+  # M13: asked again for 30 s (a copylogdb starts a moment after the node's HA does); the last reason stays
+  local h db x why want end=$(( $(epoch) + 30 ))
+  while :; do
+    why=""
+    for h in "$L" "${EX_HOST[@]}"; do
+      if [ ${#NEW_SLAVES[@]} -gt 0 ]; then
+        if ! on_node "$h" 60 0 hb_status; then why="$h: cannot read the heartbeat status: $(call_why)"; break; fi
+        for db in "${D[@]}"; do
+          for x in "${NEW_SLAVES[@]}"; do
+            [[ $OUT == *"Copylogdb $db@$x:"* ]] || { why="$h: no copy of $db from $x"; break 3; }
+          done
+        done
+      fi
+      want=standby; [ "$h" = "$MASTER_HOST" ] && want=active
+      if ! on_node "$h" 120 0 mode "${D[@]}"; then why="$h: cannot read the HA mode: $(call_why)"; break; fi
+      for db in "${D[@]}"; do mode_is "$OUT" "$db" "$want" || { why="$h: $db is not $want ($(printf '%s\n' "$OUT" | grep "^$db " | head -1))"; break 2; }; done
     done
+    [ -z "$why" ] && return 0
+    [ "$(epoch)" -lt "$end" ] || { fail verify_failed "$why"; return 1; }
+    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+    sleep 3
   done
 }
 
