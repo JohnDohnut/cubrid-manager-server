@@ -3228,14 +3228,16 @@ st_old_records_check() {
     fi
     for db in "${D[@]}"; do
       l=$(oldrec_in_list "$h" "$db"); [ -n "$l" ] || continue
-      tty_csql "$h" "$db" "$role" "select 'LOGIN' from db_root; select 'ROW', t.* from db_ha_apply_info t where t.copied_log_path in ($l); select 'NEWTBL', count(*) from _db_ha_apply_info where 1 = 0"
+      # the table is told by the catalog, not by the error text of a missing class (the server writes that in its own
+      # language): 11.5 has _db_ha_apply_info (db_ha_apply_info is its view), 11.4 db_ha_apply_info
+      tty_csql "$h" "$db" "$role" "select 'LOGIN' from db_root; select 'ROW', t.* from db_ha_apply_info t where t.copied_log_path in ($l); select 'TBL', class_name from db_class where class_name in ('_db_ha_apply_info', 'db_ha_apply_info') and class_type = 'CLASS'"
       if [ "$RC" = 2 ]; then fail old_records_failed "$h: csql on $db did not end: $(one_line "$OUT" | cut -c1-200)"; return 1; fi
       if ! printf '%s\n' "$OUT" | grep -q '^LOGIN$'; then
         fail dba_login_failed "$h: the dba login to $db failed: $(csql_error "$OUT")"; return 1
       fi
-      if printf '%s\n' "$OUT" | grep -q $'^NEWTBL\t'; then OR_TBL[$h/$db]=_db_ha_apply_info
-      elif [[ $OUT == *'Unknown class'*'_db_ha_apply_info'* ]]; then OR_TBL[$h/$db]=db_ha_apply_info
-      else fail old_records_failed "$h: cannot tell the apply info table of $db: $(csql_error "$OUT")"; return 1
+      if printf '%s\n' "$OUT" | grep -qE $'^TBL\t\'?_db_ha_apply_info'; then OR_TBL[$h/$db]=_db_ha_apply_info
+      elif printf '%s\n' "$OUT" | grep -qE $'^TBL\t\'?db_ha_apply_info'; then OR_TBL[$h/$db]=db_ha_apply_info
+      else fail old_records_failed "$h: cannot tell the apply info table of $db: $(w=$(csql_error "$OUT"); printf '%s' "${w:-neither _db_ha_apply_info nor db_ha_apply_info is a table there}")"; return 1
       fi
       rows=$(printf '%s\n' "$OUT" | grep -c $'^ROW\t')
       n=$((n + rows))
