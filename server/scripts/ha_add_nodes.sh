@@ -374,8 +374,9 @@ ssh_alive() { timeout 10 ssh -F "$SSH_CONFIG" -O check "$1" </dev/null >/dev/nul
 
 # the node's $CUBRID, read through its login shell (bash: .bash_profile, csh/tcsh: .cshrc); the command line stays
 # fixed ("sh -s"), the small reader comes on stdin
-discover_cubrid() {   # discover_cubrid <host> : sets N_CUBRID[host]; OUT has the reason when it fails
+discover_cubrid() {   # discover_cubrid <host> : sets N_CUBRID[host]; OUT has the reason when it fails (DISC_RC: 124 no answer, 255 ssh)
   local out
+  DISC_RC=0
   out=$(timeout 60 ssh -F "$SSH_CONFIG" -T "$1" 'sh -s' 2>&1 <<'READ'
 s=$(getent passwd "$(id -un)" | cut -d: -f7)
 case $s in
@@ -385,7 +386,10 @@ esac
 echo "@@CUBRID=$v"
 READ
 )
-  local v
+  local v rc=$?
+  # M28: no answer in time and a failed ssh are said as such, not as "CUBRID not found"
+  if [ $rc -eq 124 ]; then DISC_RC=124 OUT="no answer from $1 in 60 s"; return 1; fi
+  if [ $rc -eq 255 ]; then DISC_RC=255 OUT="ssh to $1 failed: $(printf '%s\n' "$out" | grep -v '^$' | tail -1)"; return 1; fi
   v=$(printf '%s\n' "$out" | sed -n 's/^@@CUBRID=//p' | tail -1)
   if [ -z "$v" ] || ! valid_path "$v"; then OUT=${v:-$(printf '%s\n' "$out" | grep -v '^$' | tail -1)}; return 1; fi
   N_CUBRID[$1]=$v
@@ -454,6 +458,8 @@ on_node() {
     RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L"
   elif [ -z "${N_CUBRID[$host]:-}" ] && ! discover_cubrid "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="cannot find CUBRID there: $OUT"
+    [ "${DISC_RC:-0}" = 124 ] && { TIMED_OUT=1; not_sent="$OUT"; }
+    [ "${DISC_RC:-0}" = 255 ] && not_sent="$OUT"
   elif ! ssh_alive "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the connection to $host is gone"
   else
@@ -473,7 +479,9 @@ on_node() {
   local full=$OUT body
   body=$(printf '%s\n' "$full" | awk '/^@@BEGIN$/ { on=1; next } /^@@END / { on=0; next } on')
   printf '%s\n' "$full" | sed 's/^/  /' >> "$LOG"
-  if [ "$TIMED_OUT" = 1 ] || [ "$CANCEL_KILLED" = 1 ]; then OUT=$body; return $RC; fi
+  # M28: a call that ran out of time says so first (the output so far follows)
+  if [ "$TIMED_OUT" = 1 ]; then OUT="no answer from $host in $limit s${body:+: $body}"; return $RC; fi
+  if [ "$CANCEL_KILLED" = 1 ]; then OUT=$body; return $RC; fi
   if ! printf '%s\n' "$full" | grep -q '^@@END '; then
     NO_RESULT=1
     # the last meaningful line (not the markers of the node script)
@@ -1240,13 +1248,21 @@ node_login_check() {
     case $out in
       *"currently not available"*) fail account_no_shell "$h: the account's login shell does not allow a login ($(one_line "$out"))" ;;
       *) if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then fail remote_shell_failed "$h: the account's login shell cannot run a command ($rc)"
+         elif [ $rc -eq 124 ]; then fail no_answer "$h: no answer from a test login in 60 s"
          elif [ $rc -eq 255 ] && ! ssh_alive "$h"; then fail connection_lost "$h: the connection broke"
          else fail ssh_failed "$h: $(one_line "$out" | tail -c 200)"
          fi ;;
     esac
     return 1
   fi
-  discover_cubrid "$h" || { fail cubrid_not_found "$h: CUBRID was not found for this account ($(one_line "$OUT"))"; return 1; }
+  if ! discover_cubrid "$h"; then
+    case ${DISC_RC:-0} in
+      124) fail no_answer "$h: $OUT" ;;
+      255) fail ssh_failed "$h: $OUT" ;;
+      *) fail cubrid_not_found "$h: CUBRID was not found for this account ($(one_line "$OUT"))" ;;
+    esac
+    return 1
+  fi
   # the node script is checked before it runs (its own report could be made up): hash, version line and the
   # owner and mode of the file, of every folder above it (real path) and of the folder that holds a link to it
   local v f="${N_CUBRID[$h]}/share/cms/ha_node.sh"
@@ -3336,7 +3352,15 @@ master_guard() {   # master_guard <index>: before S9 record, before the first S1
   # a busy server can answer changemode with "unknown" once: read up to 5 times, 3 s apart, before deciding
   local try
   for try in 1 2 3 4 5; do
-    master_state || { fail master_changed "$MASTER_HOST: cannot read the state of the master ($(one_line "$OUT"))"; return 1; }
+    # M26: a state that could not be read is not a change of the master: the cause of the read is told
+    if ! master_state; then
+      local mcode=precheck_failed
+      if [ "$TIMED_OUT" = 1 ]; then mcode=no_answer
+      elif [ "$CONN_LOST" = 1 ]; then mcode=connection_lost
+      elif [ "$NO_RESULT" = 1 ]; then mcode=ssh_failed
+      fi
+      fail "$mcode" "$MASTER_HOST: cannot read the state of the master: $(call_why)"; return 1
+    fi
     if [ "$id" = backup ]; then
       printf '%s\n' "$MSTATE" | awk '$2 != "active" || $3 == "none" { bad = 1 } END { exit !bad }' || break
     else
