@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261214.1
+SCRIPT_VERSION=5.0.0-20261214.2
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -291,6 +291,7 @@ node_drop_backups() {   # node drop_backups <tag> <path>... : after success, rem
   local tag=$1 p
   shift
   for p in "$@"; do rm -f "$p.bak.$tag" "$p.new.$tag"; done
+  rm -f "$(journal_file)"
 }
 
 node_info() {
@@ -932,7 +933,12 @@ node_hb_status() {
   return $rc
 }
 
-node_exists() { local p; for p in "$@"; do [ -e "$p" ] && echo "EXISTS $p" || echo "MISSING $p"; done; }
+node_exists() {   # a missing log copy folder of a node in the HA lists now is one HA will make: journaled (M04)
+  local p
+  for p in "$@"; do
+    if [ -e "$p" ]; then echo "EXISTS $p"; else echo "MISSING $p"; is_copy_dir "$p" && journal_add "$p"; fi
+  done
+}
 # old_copies check|remove <path>... : the log copy folders an earlier node of a name being added left on this node
 # (<copy base>/<db>_<node>, see is_old_copy_path). check: "OLD <path> <folder 0|1> <copy log <db>_lgat 0|1> <processes>"
 # and "PROC <path> <pid> <command line>" for each copylogdb or applylogdb that runs on it (-L names the folder or its
@@ -991,21 +997,22 @@ node_keep_old() {
   [ "$log" = "$vol" ] || paths+=("$log")
   for p in "${paths[@]}"; do
     if [ -d "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then
-      mv "$p" "$p$suffix" && echo "MOVED $p" || return 1
+      mv "$p" "$p$suffix" && echo "MOVED $p" && journal_add "$p" || return 1
     fi
   done
   for x in "$@"; do
     d="$home/${db}_$x"
     [ -d "$d" ] || continue
-    mv "$d" "$d$suffix" && echo "MOVED $d" || return 1
+    mv "$d" "$d$suffix" && echo "MOVED $d" && journal_add "$d" || return 1
   done
   for p in "${paths[@]}"; do
-    if [ -d "$p" ]; then echo "EMPTY $p"; continue; fi
+    if [ -d "$p" ]; then echo "EMPTY $p"; journal_add "$p"; continue; fi
     parents=() a=$(dirname "$p")
     while [ ! -e "$a" ] && [ "$a" != / ]; do parents=("$a" "${parents[@]}"); a=$(dirname "$a"); done
     mkdir -p "$p" || return 1
     for a in "${parents[@]}"; do echo "PARENT $a"; done
     echo "CREATED $p"
+    journal_add "$p" "${parents[@]}"
   done
 }
 
@@ -1170,6 +1177,12 @@ ha_dbs() { awk -F= '/^[ \t]*ha_db_list[ \t]*=/ { v = $2 } END { gsub(/[ \t]/, ""
 is_ha_db() { [[ " $(ha_dbs) " == *" $1 "* ]] && [ -n "$(db_field "$1" 2)" ]; }
 d_paths() { local db; for db in $(ha_dbs); do db_field "$db" 2; db_field "$db" 4; done; }
 is_d_path() { local p; for p in $(d_paths); do [ "$1" = "$p" ] && return 0; done; return 1; }
+# M04: the folders this node made, moved or saw missing for this job (restore, keep_old, the log copy folders HA is about
+# to make). Their undo stays allowed after the setting files were put back (a second rollback): the checks above read
+# the files as they are now
+journal_file() { printf '%s/tmp/ha_add_nodes_paths.%s' "$CUBRID" "$JOB"; }
+journal_add() { local p; for p in "$@"; do valid_path "$p" && ! in_journal "$p" && printf '%s\n' "$p" >> "$(journal_file)"; done; return 0; }
+in_journal() { [ -f "$(journal_file)" ] && grep -qxF "$1" "$(journal_file)"; }
 holds_d_path() { local p; for p in $(d_paths); do [[ $p == "$1"/* ]] && return 0; done; return 1; }
 under_backup() { [[ $1 == */ha_add_nodes_backup/$JOB || $1 == */ha_add_nodes_backup/$JOB/* || $1 == */ha_add_nodes_backup/$JOB.preflight || $1 == */ha_add_nodes_backup/$JOB.preflight/* ]]; }
 is_marked() { [[ $1 == *".ha_add_nodes_$JOB" ]]; }
@@ -1235,16 +1248,16 @@ allowed() {
     drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     mkdir) for p in "$@"; do valid_path "$p" && { under_backup "$p" || [ "$p" = "$(copy_base)" ]; } || return 1; done ;;
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
-    remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p"; } || return 1; done ;;
+    remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p" || in_journal "$p"; } || return 1; done ;;
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
     old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
     glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
       valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^ha_(add_nodes|apply_config)$ ]] || return 1
       [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
     job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
-    clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && is_d_path "$2" ;;
-    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1"; } ;;
-    rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1"; } ;;
+    clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
+    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1" || in_journal "$1"; } ;;
+    rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1" || in_journal "$1"; } ;;
     keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
     restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
     first_copylog) is_ha_db "$1" && names_ok "$2" ;;
