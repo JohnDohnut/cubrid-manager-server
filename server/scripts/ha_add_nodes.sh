@@ -1995,9 +1995,11 @@ wa_check_watch() {
   return 0
 }
 wait_active() {
-  local h=$1 idle=$2 snap last="" since db waiting=() m hs hrc pid f
+  local h=$1 idle=$2 snap last="" since db waiting=() m hs hrc pid f began cap
   shift 2
-  since=$(epoch) WA_TAKEOVER=""
+  since=$(epoch) WA_TAKEOVER="" began=$(epoch)
+  # M09: the whole wait has a limit too (10 times the idle time): states that keep changing do not wait forever
+  cap=$(( idle * 10 ))
   f=$(mktemp "$JOB_DIR/wa.XXXXXX")
   while :; do
     if [ ${#WA_WATCH[@]} -gt 0 ]; then
@@ -2024,11 +2026,16 @@ wait_active() {
       snap=$(printf '%s\n%s\n' "$m" "$hs" | grep -E 'HA-Node Info|Node |Server |Copylogdb |Applylogdb | (active|standby|to-be-active|maintenance|unknown|idle)' | sed 's/pid [0-9]*, //')
       if [ "$snap" != "$last" ]; then last=$snap; since=$(epoch); fi
     fi
+    # a cancel first (M01): a wait that also ran out ends as cancelled, not as a stall
+    [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ] && { OUT="cancelled"; rm -f "$f"; return 130; }
     if [ $(( $(epoch) - since )) -ge "$idle" ]; then
       OUT="not active: ${waiting[*]}; nothing changed for $idle s ($(one_line "$m" | cut -c1-200))"
       rm -f "$f"; return 1
     fi
-    [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ] && { OUT="cancelled"; rm -f "$f"; return 130; }
+    if [ $(( $(epoch) - began )) -ge "$cap" ]; then
+      OUT="not active: ${waiting[*]}; still not active after $cap s in all, while its state kept changing ($(one_line "$m" | cut -c1-200))"
+      rm -f "$f"; return 1
+    fi
     if [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rm -f "$f"; return 2; }; sleep 1; else sleep 3; fi
   done
 }
@@ -2056,7 +2063,16 @@ fr_wait_master() {
   local when="while $mh (the old master) was not active"
   if [ $rc = 0 ] && [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rc=2; when="right after $mh (the old master) was seen active"; }; fi
   WA_WATCH=()
-  [ $rc = 0 ] || [ $rc = 130 ] && return $rc
+  [ $rc = 0 ] && return 0
+  if [ $rc = 130 ]; then
+    # cancelled while waiting (M01): the nodes started with it are stopped as well, so none of them runs unwatched
+    for c in "$@"; do
+      on_node "$c" 600 0 ha_stop && stopped+="${stopped:+ }$c" || log "cancelled wait: $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"
+    done
+    JOB[stalled_stopped_nodes]=$stopped; job_write
+    OUT="cancelled while $mh (the old master) was not active; the nodes started with it were stopped (${stopped:-none})"
+    return 130
+  fi
   if [ $rc = 2 ]; then
     set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 $when"; c=$1; set -- "${WA_WATCH_ALL[@]}"
     [[ " $* " == *" $c "* ]] || set -- "$@" "$c"
@@ -2132,7 +2148,7 @@ st_full_wait_master() {
   # the existing nodes, still stopped, are watched too (U12)
   FR_ALSO_WATCH=(); for i in $(existing_order); do [ "$i" = "$MASTER_HOST" ] || FR_ALSO_WATCH+=("$i"); done
   fr_wait_master "$IDLE_SEC" "$MASTER_HOST" "$(join_by , "${D[@]}")" "${with[@]}"; rc=$?
-  [ $rc = 130 ] && { fail cancelled cancelled; return 1; }
+  [ $rc = 130 ] && { fail cancelled "$OUT"; return 1; }
   if [ $rc != 0 ]; then
     fail master_start_stalled "$OUT"
     return 1
@@ -4369,7 +4385,7 @@ for i in "${!S_ID[@]}"; do
     fi
   fi
   [ "$UNDO_FAILED" = 1 ] && { FAIL_CODE=undo_write_failed; FAIL_MSG="cannot write the undo log $UNDO (the list of changes may be incomplete): $FAIL_MSG"; }
-  case $FAIL_CODE in no_response|connection_lost|ssh_failed|undo_write_failed|master_changed) ;; *)
+  case $FAIL_CODE in no_response|connection_lost|ssh_failed|undo_write_failed|master_changed|master_start_stalled|state_write_failed) ;; *)
     [ "$CANCEL" = 1 ] && { FAIL_CODE=cancelled; FAIL_MSG="cancelled during ${S_ID[$i]}${FAIL_MSG:+ ($FAIL_MSG)}"; } ;;
   esac
   step_set "$i" failed "$FAIL_MSG"
