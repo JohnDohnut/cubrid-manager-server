@@ -56,6 +56,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -78,6 +79,9 @@ using std::string;
 using std::vector;
 
 extern char **environ;
+
+/* U15: the free room the job folder needs before a job starts */
+#define JOB_DIR_MIN_ROOM (64ULL * 1048576)
 
 namespace
 {
@@ -718,8 +722,22 @@ namespace
       {
 	*prev = content;	/* this job's own blocked/interrupted mark comes back if it cannot start */
 	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + "\n";
-	ftruncate (fd, 0);
-	pwrite (fd, line.data (), line.size (), 0);
+	/* written over the old line (no truncation first): a full disk must not leave the lock empty (U15) */
+	ssize_t w = pwrite (fd, line.data (), line.size (), 0);
+	if (w != (ssize_t) line.size ())
+	  {
+	    int e = errno;
+	    ssize_t r = pwrite (fd, content.data (), content.size (), 0);
+	    if (r == (ssize_t) content.size ())
+	      {
+		ftruncate (fd, (off_t) content.size ());
+	      }
+	    *holder = "cannot write " + path + ": " + (w < 0 ? strerror (e) : "short write");
+	    flock (fd, LOCK_UN);
+	    close (fd);
+	    return -1;
+	  }
+	ftruncate (fd, (off_t) line.size ());
       }
     else
       {
@@ -749,7 +767,11 @@ namespace
 	was >> w >> u;
 	if (u == uuid && (w == "blocked" || w == "running"))
 	  {
-	    pwrite (fd, prev.data (), prev.size (), 0);
+	    if (pwrite (fd, prev.data (), prev.size (), 0) != (ssize_t) prev.size ())
+	      {
+		LOG_WARN ("ha_add_nodes: cannot write back the lock line of job %s in %s: %s", uuid.c_str (), path.c_str (),
+			  strerror (errno));
+	      }
 	  }
       }
     flock (fd, LOCK_UN);
@@ -1506,6 +1528,7 @@ namespace
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
       { "ssh_failed", "See the message and the node's sshd log." },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
+      { "job_dir_no_room", "Free room on the disk of $CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), then try again." },
       { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
       { "lock_owner_unreachable", "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty $CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid." },
       { "stale_group_lock", "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over." },
@@ -3337,6 +3360,22 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     {
       return give_up_code (sc, why);
     }
+  /* U15: the job keeps its state, log and copies under $CUBRID/tmp/ha_add_nodes; with that disk (nearly) full its
+     state would stop changing and a finished job would look interrupted. Refused before anything starts */
+  {
+    struct statvfs vs;
+    mkdir_p (jobs_root ());
+    if (statvfs (jobs_root ().c_str (), &vs) == 0)
+      {
+	unsigned long long room = (unsigned long long) vs.f_bavail * vs.f_frsize;
+	if (room < JOB_DIR_MIN_ROOM)
+	  {
+	    return give_up_code ("job_dir_no_room", "only " + std::to_string (room / 1048576) + " MB free under "
+				 + jobs_root () + " (at least " + std::to_string (JOB_DIR_MIN_ROOM / 1048576)
+				 + " MB needed for the job's state and log)");
+	  }
+      }
+  }
   for (size_t i = 0; i < all.size (); i++)
     {
       for (size_t k = i + 1; k < all.size (); k++)

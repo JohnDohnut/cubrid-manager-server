@@ -200,24 +200,49 @@ log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG"; }
 
 # ------------------------------------------------ job and step state files (read by the manager)
 
+# U15: a reserve the job gives up when a state file cannot be written (its folder's disk is full), so that state, and
+# the end, can still be written; the run stops at the next step (state_write_failed) and holds the lock
+RESERVE="$JOB_DIR/reserve" STATE_WRITE_FAILED=0
+head -c 1048576 /dev/zero > "$RESERVE" 2>/dev/null || rm -f "$RESERVE"
+state_full() {
+  [ "$STATE_WRITE_FAILED" = 1 ] && return 0
+  STATE_WRITE_FAILED=1; rm -f "$RESERVE"
+  log "a state file of the job could not be written: the disk of $JOB_DIR is full or read-only (the reserve was let go)"
+}
 declare -A JOB=()
 job_write() {   # swapped in only when the whole file was written (a full disk keeps the last good state)
-  local k tmp="$JOB_DIR/job.tmp" ok=1
-  : > "$tmp" || return 1
-  for k in "${!JOB[@]}"; do printf '%s=%s\n' "$k" "$(one_line "${JOB[$k]}")" >> "$tmp" || ok=0; done
-  [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/job"
+  local k tmp="$JOB_DIR/job.tmp" ok try
+  for try in 1 2; do
+    ok=1
+    : > "$tmp" 2>/dev/null || ok=0
+    if [ $ok = 1 ]; then
+      for k in "${!JOB[@]}"; do printf '%s=%s\n' "$k" "$(one_line "${JOB[$k]}")" >> "$tmp" 2>/dev/null || { ok=0; break; }; done
+    fi
+    [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/job" 2>/dev/null && return 0
+    rm -f "$tmp"
+    [ "$try" = 1 ] && state_full
+  done
+  return 1
 }
 job_set() { JOB[$1]=$2; job_write; }
 
 S_ID=() S_TITLE=() S_NODE=() S_DB=() S_STATE=() S_DETAIL=() S_STAGE=()
 steps_write() {
-  local i tmp="$JOB_DIR/steps.tmp" ok=1
-  : > "$tmp" || return 1
-  for i in "${!S_ID[@]}"; do
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$((i + 1))" "${S_ID[$i]}" "${S_TITLE[$i]}" "${S_NODE[$i]}" "${S_DB[$i]}" \
-      "${S_STATE[$i]}" "$(one_line "${S_DETAIL[$i]}")" "${S_STAGE[$i]:-}" >> "$tmp" || ok=0
+  local i tmp="$JOB_DIR/steps.tmp" ok try
+  for try in 1 2; do
+    ok=1
+    : > "$tmp" 2>/dev/null || ok=0
+    if [ $ok = 1 ]; then
+      for i in "${!S_ID[@]}"; do
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$((i + 1))" "${S_ID[$i]}" "${S_TITLE[$i]}" "${S_NODE[$i]}" "${S_DB[$i]}" \
+          "${S_STATE[$i]}" "$(one_line "${S_DETAIL[$i]}")" "${S_STAGE[$i]:-}" >> "$tmp" 2>/dev/null || { ok=0; break; }
+      done
+    fi
+    [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/steps" 2>/dev/null && return 0
+    rm -f "$tmp"
+    [ "$try" = 1 ] && state_full
   done
-  [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/steps"
+  return 1
 }
 step_add() { S_STAGE+=("$1"); S_ID+=("$2"); S_TITLE+=("$3"); S_NODE+=("$4"); S_DB+=("$5"); S_STATE+=(pending); S_DETAIL+=(""); }
 # the step table is the one record of where a run or plan is (a job killed in it says so from there, as status shows it)
@@ -1337,6 +1362,8 @@ action_for() {
     new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
+    state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
+    port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
     cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
     hosts_unresolved) echo "Give the address of each name marked unresolved (the node's IP, or a hosts entry), then run again" ;;
@@ -3802,10 +3829,12 @@ rb_not_started() {
   [ -s "$JOB_DIR/inflight.before_rollback" ] && mv -f "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/inflight"
   close_masters
   log "the rollback did not start ($code: $msg): the job is left as it was"
+  rm -f "$RESERVE"
   exit 0
 }
 
 finish() {   # finish <status>
+  rm -f "$RESERVE"   # its room is for the end's state
   # a rollback that undid nothing leaves the job as it was
   [ "$ACTION" = rollback ] && [ "${RB_BEGUN:-0}" = 0 ] && [ -s "$JOB_DIR/job.before_rollback" ] && rb_not_started "$1"
   # a job that stopped without undoing what it changed (or with the group stopped) keeps the lock
@@ -3873,6 +3902,7 @@ if ! lock_edit lock_take_fn; then
   [ "$ACTION" = rollback ] && finish fail
   job_write
   JOB[status]=fail; JOB[phase]=done; job_write
+  rm -f "$RESERVE"
   exit 1
 fi
 if [ -z "$SSH_CONFIG" ] || [ ! -f "$SSH_CONFIG" ]; then JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail; fi
@@ -4121,6 +4151,7 @@ fi   # add mode
 failed_at=-1
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
+  if [ "$STATE_WRITE_FAILED" = 1 ]; then FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   if [ "$CANCEL" = 1 ]; then FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   step_set "$i" running
   log "step $((i + 1))/${#S_ID[@]} ${S_ID[$i]}${S_NODE[$i]:+ [${S_NODE[$i]}]}${S_DB[$i]:+ [${S_DB[$i]}]}"
@@ -4178,7 +4209,8 @@ fi
 
 JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; job_write
 # the old master did not become active: nothing is undone on top of it (the undo would start the other nodes)
-if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ]; then
+# a full job folder (state_write_failed): nothing is undone on top of it either (the undo log is written there too)
+if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ] || [ "$FAIL_CODE" = state_write_failed ]; then
   # stop where it failed: report the step, the cause and everything changed so far; undo only on request
   if [ "$AUTO_ROLLBACK" = 1 ]; then
     JOB[auto_rollback_result]=not_run; JOB[auto_rollback_note]=$AR_STALLED_WHY
