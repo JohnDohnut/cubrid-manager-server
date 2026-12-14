@@ -202,8 +202,10 @@ log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG"; }
 
 # U15: a reserve the job gives up when a state file cannot be written (its folder's disk is full), so that state, and
 # the end, can still be written; the run stops at the next step (state_write_failed) and holds the lock
-RESERVE="$JOB_DIR/reserve" STATE_WRITE_FAILED=0
-head -c 1048576 /dev/zero > "$RESERVE" 2>/dev/null || rm -f "$RESERVE"
+RESERVE="$JOB_DIR/reserve" STATE_WRITE_FAILED=0 RESERVE_MADE=0
+head -c 1048576 /dev/zero > "$RESERVE" 2>/dev/null && RESERVE_MADE=1 || rm -f "$RESERVE"
+# state_failed: a state write failed, here or in a subshell (it let the reserve go)
+state_failed() { [ "$STATE_WRITE_FAILED" = 1 ] || { [ "$RESERVE_MADE" = 1 ] && [ ! -e "$RESERVE" ]; }; }
 # job_dir_ok: 4 KB can be written in the job folder now
 job_dir_ok() { local r=0; { printf '%4096s' x > "$JOB_DIR/wtest"; } 2>/dev/null || r=1; rm -f "$JOB_DIR/wtest"; return $r; }
 state_full() {
@@ -4303,7 +4305,7 @@ fi   # add mode
 failed_at=-1
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
-  if [ "$STATE_WRITE_FAILED" = 1 ]; then FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
+  if state_failed; then FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   if [ "$CANCEL" = 1 ]; then FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   step_set "$i" running
   log "step $((i + 1))/${#S_ID[@]} ${S_ID[$i]}${S_NODE[$i]:+ [${S_NODE[$i]}]}${S_DB[$i]:+ [${S_DB[$i]}]}"
@@ -4317,7 +4319,7 @@ for i in "${!S_ID[@]}"; do
     fi
     continue
   fi
-  if [ "$STATE_WRITE_FAILED" = 1 ] || ! job_dir_ok; then
+  if state_failed || ! job_dir_ok; then
     # U15: the job folder cannot be written (a call's answer had nowhere to go): that is the cause; a command that may
     # still run there is checked by the rollback first, as for a lost connection
     state_full
