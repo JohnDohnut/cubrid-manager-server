@@ -3578,6 +3578,11 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	{
 	  args.push_back ("--rollback-convert");
 	}
+      /* rollback: put back the copies from before the job also over files changed after it (changed_after_job) */
+      if (req_str (request, "overwrite_changed") == "yes")
+	{
+	  args.push_back ("--overwrite-changed");
+	}
       if (req_str (request, "start_ha", "yes") == "no")
 	{
 	  args.push_back ("--no-start-ha");
@@ -4356,6 +4361,10 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   /* a node adding job that could not keep a node's copies of its setting files (the next settings apply may list
      changes there that were made by this job) */
   response["apply_mark_failed"] = job["apply_mark_failed"];
+  /* files the job changed that were changed again after it ("host:path ..."; a rollback refused them, or with
+     overwrite_changed kept them first as changed_kept "host:<path>.changed.<tag> ...") */
+  response["changed_files"] = job["changed_files"];
+  response["changed_kept"] = job["changed_kept"];
   /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {

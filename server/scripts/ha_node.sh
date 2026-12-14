@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261213.3
+SCRIPT_VERSION=5.0.0-20261214.1
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -181,13 +181,37 @@ node_dbtxt_add_hosts() {
     { print }' "$file" > "$tmp" && replace_file "$file" "$tmp"
 }
 
-# node undo_file <path> <tag> : the copy back, or the file removed when there was none
+# node undo_file <path> <tag> [<keep tag>] : the copy back, or the file removed when there was none. With a keep tag
+# the file as it is now is kept first as <path>.changed.<keep tag> ("KEPT <that path>"): it was changed after the job
 node_undo_file() {
-  local path=$1 tag=$2
+  local path=$1 tag=$2 keep=${3:-}
+  if [ -n "$keep" ] && [ -e "$path" ] && { [ -e "$path.bak.$tag" ] || [ -e "$path.new.$tag" ]; }; then
+    cp -p "$path" "$path.changed.$keep" || { echo "cannot keep $path as $path.changed.$keep"; return 1; }
+    echo "KEPT $path.changed.$keep"
+  fi
   if [ -e "$path.bak.$tag" ]; then mv -f "$path.bak.$tag" "$path" && echo "restored $path"
   elif [ -e "$path.new.$tag" ]; then rm -f "$path" "$path.new.$tag" && echo "removed $path (it did not exist)"
   else echo "nothing to undo for $path"
   fi
+}
+
+# node sha_files <path>... : "SHA <sha256> <path>", or "SHA - <path>" when it is not there
+node_sha_files() {
+  local p
+  for p in "$@"; do
+    if [ -f "$p" ]; then echo "SHA $(sha256sum "$p" | cut -d' ' -f1) $p"; else echo "SHA - $p"; fi
+  done
+}
+
+# node undo_sha <path> <tag> [<path> <tag>]... : "SHA <sha256 or -> <yes|no: a copy to put back> <path>"
+node_undo_sha() {
+  local sum b
+  while [ $# -ge 2 ]; do
+    if [ -f "$1" ]; then sum=$(sha256sum "$1" | cut -d' ' -f1); else sum=-; fi
+    if [ -e "$1.bak.$2" ] || [ -e "$1.new.$2" ]; then b=yes; else b=no; fi
+    echo "SHA $sum $b $1"
+    shift 2
+  done
 }
 
 node_drop_backups() {   # node drop_backups <tag> <path>... : after success, remove the kept copies
@@ -1129,7 +1153,9 @@ allowed() {
     conf_edit) [[ $1 == "$CUBRID/conf/cubrid.conf" || $1 == "$CUBRID/conf/cubrid_ha.conf" ]] && tag_ok "$2" && { shift 2; entries_ok "$@"; } ;;
     dbtxt_put) tag_ok "$1" && names_ok "$2" && paths_ok "$3" "$5" && [[ $4 =~ ^[A-Za-z0-9._:-]+$ ]] && { [ -z "${6:-}" ] || { [[ $6 == file:* ]] && valid_path "${6#file:}"; }; } ;;
     dbtxt_add_hosts) tag_ok "$1" && [[ $2 =~ ^[A-Za-z0-9._,-]+$ ]] && { shift 2; names_ok "$@"; } ;;
-    undo_file) is_conf "$1" && tag_ok "$2" ;;
+    undo_file) is_conf "$1" && tag_ok "$2" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && tag_ok "$3"; }; } ;;
+    sha_files) [ $# -ge 1 ] && { for p in "$@"; do is_conf "$p" || return 1; done; } ;;
+    undo_sha) [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && while [ $# -ge 2 ]; do is_conf "$1" && tag_ok "$2" || return 1; shift 2; done ;;
     drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     mkdir) for p in "$@"; do valid_path "$p" && { under_backup "$p" || [ "$p" = "$(copy_base)" ]; } || return 1; done ;;
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
@@ -1172,6 +1198,8 @@ node_dispatch() {
     dbtxt_put) node_dbtxt_put "$@" ;;
     dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;
     undo_file) node_undo_file "$@" ;;
+    sha_files) node_sha_files "$@" ;;
+    undo_sha) node_undo_sha "$@" ;;
     drop_backups) node_drop_backups "$@" ;;
     server_start) node_server_start "$@" ;;
     server_ensure) node_server_ensure "$@" ;;

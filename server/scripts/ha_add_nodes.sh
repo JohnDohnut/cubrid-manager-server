@@ -54,6 +54,8 @@
 #     --confirm-old-records-removal   (run) remove what an earlier node of a name being added left on the nodes (its
 #                                     log copy folders and applied positions, the plan's old_records), as the manual's
 #                                     steps for removing a slave do, before the backup
+#     --overwrite-changed             (rollback) put back the copies from before the job also over files that were
+#                                     changed after it (changed_after_job); each is kept as <file>.changed.<tag> first
 #     --dba-passwords-fd5             (run) the dba password of each database comes on descriptor 5 from the manager
 #
 # Every value is an argument; nothing in this file is meant to be edited. The OS passwords never reach this script:
@@ -126,7 +128,7 @@ CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300 MODE=add CONFIRM_NODE=0 CHANGED_ARG=()
-CONFIRM_OLDREC=0 DBA_PW_FD=0
+CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -166,6 +168,7 @@ while [ $# -gt 0 ]; do
     --changed-key) CHANGED_ARG+=("$2"); shift 2 ;;
     --confirm-node-restart) CONFIRM_NODE=1; shift ;;
     --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
+    --overwrite-changed) OVERWRITE_CHANGED=1; shift ;;
     --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -1364,6 +1367,7 @@ action_for() {
     confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
     dba_password_needed) echo "Give the dba password of each database in the plan's dba_password_needed (an empty one when dba has none)" ;;
     dba_login_failed) echo "Check the dba password of that database (nothing was removed; the job does not try again)" ;;
+    changed_after_job) echo "Files this job changed were changed again after it (changed_files: host:path): putting back the copies from before the job would lose those changes. Look at them first; then roll back again with overwrite_changed=yes (each such file is kept as <file>.changed.<tag> before the copy from before the job is put back; take the wanted changes from there afterwards), or edit them back to what the job left and roll back again" ;;
     old_records_failed) echo "See the message: on that node remove what is left by hand (the folder, then DELETE FROM the apply info table WHERE copied_log_path = the path, with csql --sysadm, on a slave or replica with --write-on-standby too), then run again" ;;
     no_pty_tool) echo "Install the script command (util-linux) on this server: csql asks for the dba password only on a terminal, and script gives it one" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
@@ -3085,11 +3089,73 @@ out_cause() {
   if [ -n "$l" ] && [ -n "$c" ]; then printf '%s (%s)' "$l" "$c"; else printf '%s' "${l:-$c}"; fi
 }
 
+# U25: the files a job changed are compared at the start of a rollback with what the job left there (rec_hashes), so a
+# change made after the job is not lost without being seen (changed_after_job)
+declare -A KEEP_CHANGED=()   # rollback --overwrite-changed: "host:path" kept as <path>.changed.<KEEP_TAG> first
+KEEP_TAG="" RB_CHANGED=()
+
+# rec_hashes <step no>: after a step finished, the sha256 of each file it changed (its undo_file lines) as H lines of
+# the undo log. A failed call only loses the comparison for those files
+rec_hashes() {
+  local s=$1 w n st h kind p rest
+  local -A by=()
+  while IFS=$'\t' read -r w n st h kind p rest; do
+    [ "$w" = U ] && [ "$st" = "$s" ] && [ "$kind" = undo_file ] && by[$h]+="$p"$'\n'
+  done < "$UNDO"
+  for h in "${!by[@]}"; do
+    local ps=()
+    mapfile -t ps < <(printf '%s' "${by[$h]}" | sort -u)
+    on_node "$h" 60 0 sha_files "${ps[@]}" || { log "$h: the files of step $s could not be hashed (a rollback does not compare them): $(call_why)"; continue; }
+    while read -r w n p; do [ "$w" = SHA ] && printf 'H\t%s\t%s\t%s\t%s\n' "$s" "$h" "$n" "$p" >> "$UNDO"; done <<< "$OUT"
+  done
+  return 0
+}
+
+# rb_changed: the files to be put back that differ now from what the job left: "host:path" in RB_CHANGED. Compared
+# only where the step that last changed the file (its last undo_file line not yet undone) finished and left its sha256
+rb_changed() {
+  RB_CHANGED=()
+  local w n st h kind p tag k sum b
+  local -A last=() ltag=() want=() by=()
+  while IFS=$'\t' read -r w n st h kind p tag; do
+    [ "$w" = U ] && [ "$kind" = undo_file ] || continue
+    grep -qx "D"$'\t'"$n" "$UNDO" && continue
+    is_abandoned "$h" && continue
+    last["$h"$'\t'"$p"]=$st ltag["$h"$'\t'"$p"]=$tag
+  done < "$UNDO"
+  for k in "${!last[@]}"; do
+    h=${k%%$'\t'*} p=${k#*$'\t'}
+    sum=$(awk -F'\t' -v s="${last[$k]}" -v h="$h" -v p="$p" '$1 == "H" && $2 == s && $3 == h && $5 == p { v = $4 } END { print v }' "$UNDO")
+    [ -n "$sum" ] || continue
+    want[$k]=$sum; by[$h]+="$p"$'\t'"${ltag[$k]}"$'\n'
+  done
+  for h in "${!by[@]}"; do
+    local ps=()
+    while IFS=$'\t' read -r p tag; do [ -n "$p" ] && ps+=("$p" "$tag"); done <<< "${by[$h]}"
+    on_node "$h" 60 0 undo_sha "${ps[@]}" || { log "$h: the files could not be compared with what the job left: $(call_why)"; continue; }
+    while read -r w sum b p; do
+      # a file with no copy to put back (a finished job dropped them) is not touched by the rollback
+      [ "$w" = SHA ] && [ "$b" = yes ] || continue
+      [ "$sum" = "${want[$h$'\t'$p]:-}" ] || RB_CHANGED+=("$h:$p")
+    done <<< "$OUT"
+  done
+  [ ${#RB_CHANGED[@]} -eq 0 ] || log "changed after the job: ${RB_CHANGED[*]}"
+  return 0
+}
+
 undo_one() {   # undo_one <host> <kind> [args...] ; 0 when it is back
   local h=$1 kind=$2
   shift 2
   case $kind in
-    undo_file) on_node "$h" 120 0 undo_file "$@" ;;
+    undo_file)
+      if [ -n "${KEEP_CHANGED[$h:$1]:-}" ]; then
+        # the first undo of that file (the newest line): what is there now is kept first
+        on_node "$h" 120 0 undo_file "$1" "$2" "$KEEP_TAG" || return 1
+        unset "KEEP_CHANGED[$h:$1]"
+        [[ $OUT == *"KEPT "* ]] && JOB[changed_kept]+="${JOB[changed_kept]:+ }$h:$1.changed.$KEEP_TAG"
+        return 0
+      fi
+      on_node "$h" 120 0 undo_file "$@" ;;
     remove) on_node "$h" 600 0 remove "$@" ;;
     rmdir_empty) on_node "$h" 60 0 rmdir_empty "$@" ;;
     move_back) on_node "$h" 600 0 move_back "$@" ;;
@@ -3721,8 +3787,10 @@ rb_not_started() {
   if rb_orig_held; then lock_edit lock_block_fn; ok=1; else lock_edit lock_free_fn; fi
   # GL_TAKEN: lines this rollback added on nodes; a held job keeps them with its own, otherwise they go
   [ $ok = 0 ] && [ ${#GL_TAKEN[@]} -gt 0 ] && group_lock_free
+  local cf=${JOB[changed_files]:-}
   JOB=()
   while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_rollback"
+  JOB[changed_files]=$cf JOB[changed_kept]=""
   # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
   [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
   JOB[rollback_not_started]=$code JOB[rollback_not_started_message]=$msg
@@ -3862,6 +3930,21 @@ if [ "$ACTION" = rollback ]; then
     for x in "${e2[@]}"; do [ -n "$x" ] && ! is_abandoned "${x%% *}" && en+="$x;"; done
     JOB[lost_nodes]=$ln JOB[lost_actions]=$en
     log "rollback without ${ABANDON[*]} (abandoned by the user): their undo lines are left"
+  fi
+  # files changed after the job: refused before anything is undone, unless the user confirmed (U25)
+  JOB[changed_files]="" JOB[changed_kept]=""
+  rb_changed
+  if [ ${#RB_CHANGED[@]} -gt 0 ]; then
+    if [ "$OVERWRITE_CHANGED" = 1 ]; then
+      KEEP_TAG=$TAG.$(epoch)
+      for x in "${RB_CHANGED[@]}"; do KEEP_CHANGED[$x]=1; done
+      JOB[changed_files]="${RB_CHANGED[*]}"
+    else
+      JOB[changed_files]="${RB_CHANGED[*]}"
+      JOB[error]=changed_after_job JOB[message]="changed after the job, so not put back: ${RB_CHANGED[*]}"
+      JOB[error_action]=$(action_for changed_after_job)
+      finish fail
+    fi
   fi
   RB_NOTE=""
   RB_BEGUN=1; rm -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/inflight.before_rollback"
@@ -4044,6 +4127,7 @@ for i in "${!S_ID[@]}"; do
   FAIL_CODE="" FAIL_MSG=""
   if master_guard "$i" && run_step "$i"; then
     step_set "$i" done
+    rec_hashes "$((i + 1))"
     if [ "${S_ID[$i]}" = convert_start_others ]; then
       JOB[convert_done]=1; CONVERT_LAST=$((i + 1)); job_write
       printf 'C\t%s\n' "$CONVERT_LAST" >> "$UNDO" || UNDO_FAILED=1
@@ -4111,6 +4195,15 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
 fi
 fill_fail "$failed_at"
 write_changes "$((failed_at + 1))"
+# a file the job changed was changed again since (U25): nothing is undone automatically, the user decides
+rb_changed
+if [ ${#RB_CHANGED[@]} -gt 0 ]; then
+  JOB[changed_files]="${RB_CHANGED[*]}" JOB[undone]=no JOB[auto_rollback_result]=not_run
+  JOB[auto_rollback_note]="changed after the job: ${RB_CHANGED[*]}"
+  JOB[error_action]="Nothing was undone automatically. $(action_for changed_after_job)"
+  hold_lock "files this job changed were changed again after it: ${RB_CHANGED[*]}"
+  finish fail
+fi
 JOB[undone]=yes
 RB_NOTE=""
 rollback_all; rb=$?
