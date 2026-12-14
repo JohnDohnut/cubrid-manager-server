@@ -4316,6 +4316,11 @@ JOB[case]=$CASE_NO; JOB[db_names]="${D[*]}"; job_write
 ENV_FAIL_MSG=""
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in node_check|preflight) ;; *) continue ;; esac
+  # row 381: a cancel between the checks (a plan too) ends the job here; nothing was changed
+  if [ "$CANCEL" = 1 ]; then
+    JOB[error]=cancelled JOB[message]="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}: nothing was changed on the nodes"
+    JOB[error_action]="Nothing was changed: run the plan again when needed"; finish cancelled
+  fi
   # account or paths differ (S2): the preflights are not tried; the plan lists every difference, then the refusal
   if [ "${S_ID[$i]}" = preflight ] && [ ${#ENV_MISMATCH[@]} -gt 0 ]; then break; fi
   step_set "$i" running
@@ -4342,6 +4347,10 @@ if [ "$MODE" = apply ]; then
   # apply: what changed on each node and how to apply it, then the same run loop
   if [ -z "$ENV_FAIL_MSG" ]; then
     ap_detect || { JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
+  fi
+  if [ "$CANCEL" = 1 ]; then
+    JOB[error]=cancelled JOB[message]="cancelled while the changed settings were read: nothing was changed on the nodes"
+    JOB[error_action]="Nothing was changed: run the plan again when needed"; finish cancelled
   fi
   ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
   build_steps
