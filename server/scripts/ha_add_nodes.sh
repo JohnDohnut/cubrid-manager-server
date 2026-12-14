@@ -206,8 +206,16 @@ RESERVE="$JOB_DIR/reserve" STATE_WRITE_FAILED=0 RESERVE_MADE=0
 head -c 1048576 /dev/zero > "$RESERVE" 2>/dev/null && RESERVE_MADE=1 || rm -f "$RESERVE"
 # state_failed: a state write failed, here or in a subshell (it let the reserve go)
 state_failed() { [ "$STATE_WRITE_FAILED" = 1 ] || { [ "$RESERVE_MADE" = 1 ] && [ ! -e "$RESERVE" ]; }; }
-# job_dir_ok: 4 KB can be written in the job folder now
-job_dir_ok() { local r=0; { printf '%4096s' x > "$JOB_DIR/wtest"; } 2>/dev/null || r=1; rm -f "$JOB_DIR/wtest"; return $r; }
+# job_dir_ok: the job folder has 1 MB free (as much as the reserve; a few KB that a removed file freed are not room)
+# and 4 KB can be written there now
+job_dir_ok() {
+  local r=0 kb
+  kb=$(df -Pk "$JOB_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  [[ $kb =~ ^[0-9]+$ ]] && [ "$kb" -lt 1024 ] && return 1
+  { printf '%4096s' x > "$JOB_DIR/wtest"; } 2>/dev/null || r=1
+  rm -f "$JOB_DIR/wtest"
+  return $r
+}
 state_full() {
   [ "$STATE_WRITE_FAILED" = 1 ] && return 0
   STATE_WRITE_FAILED=1; rm -f "$RESERVE"
