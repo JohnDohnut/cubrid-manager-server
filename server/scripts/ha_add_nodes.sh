@@ -1399,6 +1399,7 @@ action_for() {
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
     repl_not_verified) echo "The new node does not copy or apply the master's log: check its heartbeat status and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back or start replication there" ;;
     repl_not_caught_up) echo "The new node copies but did not catch up in time: check the network and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back, or check again later with a longer repl_verify_sec" ;;
+    nodes_not_seen) echo "Nodes of the group do not hear each other's heartbeat (nodes_not_seen: who does not see whom): open UDP ha_port_id both ways between those nodes (a firewall, or a network cut between the nodes only; this server reaches each of them), check with cubrid heartbeat status on each, then roll this job back" ;;
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
     master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
@@ -2545,6 +2546,7 @@ ap_build_steps() {
   fi
   if [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" = 0 ]; then
     if [ "$FULL_RESTART" = 1 ]; then
+      step_add S19 nodes_seen "Check that the nodes see each other (heartbeat)" "" ""
       for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
     fi
     # the copies of the files follow them (also when nothing needed a restart)
@@ -2811,6 +2813,31 @@ repl_verify() {
   done
 }
 
+# st_nodes_seen (U16): after HA started, every node of the group lists every other one in its heartbeat status with a
+# state other than unknown: they hear each other (UDP ha_port_id). The checks before only went from this server to
+# each node. Asked again within NODES_SEEN_SEC (heartbeats come every few seconds)
+NODES_SEEN_SEC=90
+st_nodes_seen() {
+  local hosts=() end=$(( $(epoch) + NODES_SEEN_SEC )) h x miss st
+  for h in $(existing_order) "${NEW_HOST[@]}"; do is_abandoned "$h" || hosts+=("$h"); done
+  while :; do
+    miss=""
+    for h in "${hosts[@]}"; do
+      on_node "$h" 40 0 hb_status
+      if [[ $OUT != *"HA-Node Info"* ]]; then miss+="$h: no heartbeat status ($(call_why)); "; continue; fi
+      for x in "${hosts[@]}"; do
+        [ "$x" = "$h" ] && continue
+        st=$(printf '%s\n' "$OUT" | awk -v n="$x" '$1 == "Node" && $2 == n { s = $0; sub(/.*state /, "", s); sub(/\).*/, "", s); print s; exit }')
+        case $st in ""|unknown) miss+="$h does not see $x (${st:-not listed}); " ;; esac
+      done
+    done
+    [ -z "$miss" ] && return 0
+    [ "$(epoch)" -lt "$end" ] || { JOB[nodes_not_seen]=${miss%; }; fail nodes_not_seen "after $NODES_SEEN_SEC s: ${miss%; }"; return 1; }
+    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+    sleep 3
+  done
+}
+
 st_verify_existing() {   # every existing node copies the new slaves' logs
   local h db x
   [ ${#NEW_SLAVES[@]} -eq 0 ] && return 0
@@ -2907,6 +2934,7 @@ build_steps() {
     for h in $(existing_order); do step_add S18 existing_repl_start "Start replication of the new slaves" "$h" ""; done
   fi
   if [ "$START_HA" = 1 ]; then
+    step_add S19 nodes_seen "Check that the nodes see each other (heartbeat)" "" ""
     for h in "${NEW_HOST[@]}"; do step_add S19 verify "Check the new node" "$h" ""; done
     step_add S20 verify_existing "Check that the existing nodes copy the new slaves' logs" "" ""
   fi
@@ -3093,6 +3121,7 @@ run_step() {   # run_step <index>
     apply_pending) st_apply_pending ;;
     apply_mark) st_apply_mark "$no" "$h" ;;
     verify_existing) st_verify_existing ;;
+    nodes_seen) st_nodes_seen ;;
     cleanup) st_cleanup ;;
     old_records_check) st_old_records_check ;;
     old_records_remove) st_old_records_remove "$h" ;;
