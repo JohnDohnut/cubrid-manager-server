@@ -204,6 +204,8 @@ log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG"; }
 # the end, can still be written; the run stops at the next step (state_write_failed) and holds the lock
 RESERVE="$JOB_DIR/reserve" STATE_WRITE_FAILED=0
 head -c 1048576 /dev/zero > "$RESERVE" 2>/dev/null || rm -f "$RESERVE"
+# job_dir_ok: 4 KB can be written in the job folder now
+job_dir_ok() { local r=0; { printf '%4096s' x > "$JOB_DIR/wtest"; } 2>/dev/null || r=1; rm -f "$JOB_DIR/wtest"; return $r; }
 state_full() {
   [ "$STATE_WRITE_FAILED" = 1 ] && return 0
   STATE_WRITE_FAILED=1; rm -f "$RESERVE"
@@ -4315,7 +4317,16 @@ for i in "${!S_ID[@]}"; do
     fi
     continue
   fi
-  if [ "$FAIL_CODE" = master_changed ]; then :
+  if [ "$STATE_WRITE_FAILED" = 1 ] || ! job_dir_ok; then
+    # U15: the job folder cannot be written (a call's answer had nowhere to go): that is the cause; a command that may
+    # still run there is checked by the rollback first, as for a lost connection
+    state_full
+    if [ "$NO_RESULT" = 1 ] && may_still_run "${LAST_ACTION#* }"; then
+      JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+    fi
+    FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} could not be followed: $FAIL_MSG"
+    FAIL_CODE=state_write_failed
+  elif [ "$FAIL_CODE" = master_changed ]; then :
   elif [ "$FAIL_CODE" = master_start_stalled ]; then
     # the step's own finding: the old master did not become active (a status call without an answer counts as no
     # change). The code stays, so nothing is undone automatically (that would start the other nodes first); a last
