@@ -1320,6 +1320,10 @@ namespace
 	  {
 	    close ((int) fd);
 	  }
+	/* the prompts and messages read here ("Enter Password", "csql>", "ERROR") are the English ones */
+	setenv ("CUBRID_MSG_LANG", "en_US", 1);
+	setenv ("LANG", "C", 1);
+	setenv ("LC_ALL", "C", 1);
 	execl (csql.c_str (), csql.c_str (), "-u", user.c_str (), target.c_str (), (char *) NULL);
 	_exit (127);
       }
@@ -1533,6 +1537,8 @@ namespace
       { "ssh_failed", "See the message and the node's sshd log." },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
       { "abandon_node_unchecked", "The node's name does not resolve on this server, so nothing could tell whether it is gone. Check it from another machine; if it is gone for good, roll back again with confirm_abandon_unchecked=yes." },
+      { "node_tool_missing", "Install the missing tool on the node (sha256sum is in coreutils), then try again." },
+      { "remote_shell_failed", "Check the account's login shell on the node (a password that expired, or a shell that does not run commands), then try again." },
       { "job_dir_no_room", "Free room on the disk of $CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), then try again." },
       { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
       { "lock_owner_unreachable", "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty $CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid." },
@@ -2188,10 +2194,17 @@ namespace
 	    cmd.insert (cmd.end (), { "-T", target (*r), "true" });
 	    string out, err;
 	    vector<string> cenv = ssh_env ({ });
-	    run_cmd (cmd, &cenv, NULL, &out, &err, left (10));
+	    int trc = run_cmd (cmd, &cenv, NULL, &out, &err, left (10));
 	    if ((out + err).find ("Password change required") != string::npos)
 	      {
 		set_error (r, "auth_failed", "the password of " + r->user + " has expired on the node; change it there first");
+	      }
+	    else if (trc > 0 && trc != 255)
+	      {
+		/* the node's own wording may be in another language: the exit status of "true" says it ran nothing */
+		string said = trim (out + err).substr (0, 160);
+		set_error (r, "remote_shell_failed", "the login works, but the node runs no command for " + r->user + " (exit "
+			   + std::to_string (trc) + (said.empty () ? string ("") : ": " + said) + ")");
 	      }
 	  }
       }
@@ -2705,7 +2718,7 @@ c=$(printf '%s\n' "$e" | sed -n 's/^CUBRID=//p' | head -1)
 f="$c/share/cms/ha_node.sh"
 if [ -n "$c" ] && [ -f "$f" ]; then
   rf=$(readlink -f "$f")
-  echo "NODE_SCRIPT_SHA256=$(sha256sum "$rf" | cut -d' ' -f1)"
+  if command -v sha256sum >/dev/null 2>&1; then echo "NODE_SCRIPT_SHA256=$(sha256sum "$rf" | cut -d' ' -f1)"; else echo "NODE_SCRIPT_SHA256=no_tool"; fi
   echo "NODE_SCRIPT_VERSION=$(sed -n 's/^SCRIPT_VERSION=//p' "$rf" | head -1)"
   echo "NODE_UID=$(id -u)"
   o=$(stat -c %u "$rf")
@@ -2819,6 +2832,11 @@ echo "CHECK_DONE=yes"
     else if ((*kv)["NODE_SCRIPT_SHA256"] == "missing")
       {
 	set_error (r, "node_script_missing", (*kv)["CUBRID"] + "/share/cms/ha_node.sh is missing");
+      }
+    else if ((*kv)["NODE_SCRIPT_SHA256"] == "no_tool")
+      {
+	/* the node script cannot be checked: not taken as changed */
+	set_error (r, "node_tool_missing", "sha256sum (coreutils) is not installed on the node: the node script cannot be checked");
       }
     else if ((*kv)["NODE_SCRIPT_SHA256"] != HA_NODE_SHA256)
       {

@@ -1246,8 +1246,10 @@ node_login_check() {
   out=$(timeout 60 ssh -F "$SSH_CONFIG" -T "$h" true 2>&1 </dev/null); rc=$?
   if [ $rc -ne 0 ]; then
     case $out in
+      # the node's nologin wording may be translated: its exit status 1 for "true" says the same
       *"currently not available"*) fail account_no_shell "$h: the account's login shell does not allow a login ($(one_line "$out"))" ;;
-      *) if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then fail remote_shell_failed "$h: the account's login shell cannot run a command ($rc)"
+      *) if [ $rc -eq 1 ]; then fail account_no_shell "$h: the account's login shell does not run commands (exit 1: $(one_line "$out" | tail -c 200))"
+         elif [ $rc -eq 126 ] || [ $rc -eq 127 ]; then fail remote_shell_failed "$h: the account's login shell cannot run a command ($rc)"
          elif [ $rc -eq 124 ]; then fail no_answer "$h: no answer from a test login in 60 s"
          elif [ $rc -eq 255 ] && ! ssh_alive "$h"; then fail connection_lost "$h: the connection broke"
          else fail ssh_failed "$h: $(one_line "$out" | tail -c 200)"

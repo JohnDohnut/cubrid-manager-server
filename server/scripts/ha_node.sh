@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261214.3
+SCRIPT_VERSION=5.0.0-20261215.1
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -268,7 +268,8 @@ node_port_listen_end() {
 node_port_probe() {
   local h=$1 tp=$2 up=$3 txt=$4 out i
   if [ "$tp" != - ]; then
-    if out=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$tp" 2>&1); then echo "TCP ok"
+    # the shell's error text ("Connection refused") in English (LC_ALL=C)
+    if out=$(LC_ALL=C LANG=C timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$tp" 2>&1); then echo "TCP ok"
     else echo "TCP fail ${out:-no connection in 5 s}" | tr '\n' ' '; echo; fi
   fi
   if [ "$up" != - ]; then
@@ -459,18 +460,22 @@ node_hosts_write() {
   # a broker keeps its CAS's lookups until `cubrid broker restart` (reset is not enough; a new CAS reads the new file)
   if own_proc_running cub_broker; then echo "BROKER yes"; else echo "BROKER no"; fi
   # a new process reads both now: it has to start, find localhost and (with a peer) the peer
-  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null)
-  local why=""
+  local hrc prc why=""
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null); hrc=$?
   if [[ $out == *"Could not load"* || $out == *"Invalid IP or Hostname"* ]]; then why="settings: $(one_line "$out" | cut -c1-200)"
   elif cub_master_running && [[ $out == *"master is not running"* ]]; then why="localhost does not reach this server's cub_master"
+  # the exit status too: a failure worded otherwise (another version, a timeout) is a failure (cub_master down here is
+  # no failure of the files: nothing answers then)
+  elif [ $hrc -ne 0 ] && cub_master_running && [[ $out != *"not configured for HA"* ]]; then why="heartbeat status ended with $hrc: $(one_line "$out" | cut -c1-200)"
   elif [[ $out == *"not configured for HA"* ]]; then
     # the settings loaded, but heartbeat answers nothing more without ha_mode: the peer is not tried
     rm -f "$f.pre.$tag" "$c.pre.$tag"
     echo "PRETEST settings_only (ha_mode is not on here)"
     return 0
   elif [ "$peer" != - ]; then
-    out=$(timeout 30 "${EN[@]}" cubrid heartbeat status -h "$peer" 2>&1 </dev/null)
+    out=$(timeout 30 "${EN[@]}" cubrid heartbeat status -h "$peer" 2>&1 </dev/null); prc=$?
     [[ $out == *"Could not connect"* || $out == *"Could not load"* ]] && why="$peer: $(one_line "$out" | cut -c1-200)"
+    [ -z "$why" ] && [ $prc -ne 0 ] && why="$peer: heartbeat status -h ended with $prc: $(one_line "$out" | cut -c1-200)"
   fi
   if [ -n "$why" ]; then
     if [ $had = 1 ]; then mv -f "$f.pre.$tag" "$f"; else rm -f "$f"; fi
@@ -580,9 +585,19 @@ node_detached() {   # node detached <command...>
 
 
 node_server_start() { local db rc=0; for db in "$@"; do node_detached cubrid server start "$db" || rc=1; done; return $rc; }
+# running_servers: the databases whose server runs here (cubrid server status, in English); a status that fails is not
+# "nothing runs" (cub_master down is, and says so): then the reason and 1
+running_servers() {
+  local ss ssrc
+  ss=$(timeout 30 "${EN[@]}" cubrid server status 2>&1 </dev/null); ssrc=$?
+  if [ $ssrc -ne 0 ] && [[ $ss != *"is not running"* ]]; then
+    echo "cubrid server status ended with $ssrc: $(printf '%s\n' "$ss" | grep -v '^@' | tail -1 | cut -c1-200)"; return 1
+  fi
+  printf '%s\n' "$ss" | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' '
+}
 node_server_ensure() {   # node server_ensure <db>... : start only the ones that do not run (an undo may find them running)
   local db rc=0 up
-  up=" $("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $(running_servers) " || { echo "${up# }"; return 1; }
   for db in "$@"; do
     if [[ $up == *" $db "* ]]; then echo "already running: $db"; else node_detached cubrid server start "$db" || rc=1; fi
   done
@@ -816,7 +831,7 @@ node_apply_probe() {
   done
   # the servers that run (paramdump of one that does not run fails, and there is nothing to compare then)
   local up pd prc
-  up=" $(timeout 30 "${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $(running_servers) " || echo "PROBE_FAILED${up% }"
   for db in "$@"; do
     pd=$(timeout 30 "${EN[@]}" cubrid paramdump "$db@localhost" </dev/null 2>/dev/null); prc=$?
     [ $prc != 0 ] && [[ $up == *" $db "* ]] && echo "PROBE_FAILED cubrid paramdump $db ended with $prc while the server runs"
@@ -871,7 +886,7 @@ node_repl_scan() {
 # undo forms: done when there is nothing left to do (the state may already be the wanted one, e.g. heartbeat stopped)
 node_server_stop_ensure() {   # stop only the ones that run
   local db rc=0 up
-  up=" $("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $(running_servers) " || { echo "${up# }"; return 1; }
   for db in "$@"; do
     if [[ $up == *" $db "* ]]; then node_server_stop "$db" || rc=1; else echo "not running: $db"; fi
   done
@@ -952,7 +967,8 @@ node_reload() {
 
 node_repl() {   # node repl <start|stop> <node> : success only when the output has no failure line
   local out rc
-  out=$(node_detached cubrid heartbeat repl "$1" "$2")
+  # the text checked below ("not listed") is the English message: the utility runs in English (EN)
+  out=$(node_detached "${EN[@]}" cubrid heartbeat repl "$1" "$2")
   rc=$?
   echo "$out"
   [ $rc -eq 0 ] && [[ $out != *": fail"* ]] && [[ $out != *"not listed"* ]]
@@ -1165,7 +1181,7 @@ node_first_copylog() {   # first_copylog <db> <master> : into <copy base>/<db>_<
   dir="$(copy_base)/${1}_$2"
   mkdir -p "$dir" || return 1
   echo "DIR $dir"
-  cub_admin copylogdb -L "$dir" -m async --start-page-id=-1 "$1@$2" 2>&1 </dev/null
+  "${EN[@]}" cub_admin copylogdb -L "$dir" -m async --start-page-id=-1 "$1@$2" 2>&1 </dev/null
 }
 
 node_backup() {   # backup <db> <dir> : online full backup (on the backup source)
