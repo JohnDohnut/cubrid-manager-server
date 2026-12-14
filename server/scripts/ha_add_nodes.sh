@@ -2659,15 +2659,13 @@ st_apply_pending() {   # restart_later: what still needs a restart, per node
 
 st_apply_mark() {
   on_node "$2" 60 0 apply_mark && return 0
-  # after a node adding job everything is done: a copy that cannot be kept is only reported
-  # (apply_mark_failed: the next settings apply compares that node with older copies and may list changes it did not make)
-  if [ "$MODE" != apply ]; then
-    log "$2: cannot keep the copies of the setting files: $(call_why)"
-    [[ " ${JOB[apply_mark_failed]:-} " == *" $2 "* ]] || JOB[apply_mark_failed]+="${JOB[apply_mark_failed]:+ }$2"
-    job_write
-    return 0
-  fi
-  fail command_failed "$2: cannot record the applied settings: $(one_line "$OUT")"
+  # everything is done by then (node adding, and a settings apply too: M14): a copy that cannot be kept is only
+  # reported (apply_mark_failed: the next settings apply compares that node with older copies and may list changes it
+  # did not make); nothing is undone for it
+  log "$2: cannot keep the copies of the setting files: $(call_why)"
+  [[ " ${JOB[apply_mark_failed]:-} " == *" $2 "* ]] || JOB[apply_mark_failed]+="${JOB[apply_mark_failed]:+ }$2"
+  job_write
+  return 0
 }
 
 write_plan_apply() {
@@ -4403,11 +4401,18 @@ fi
 
 fi   # add mode
 
+# late_steps_only <index>: from that step on only tidying is left (cleanup, the copies of the applied settings)
+late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[$k]} in cleanup|apply_mark) ;; *) return 1 ;; esac; done; return 0; }
 failed_at=-1
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
   if state_failed; then FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
-  if [ "$CANCEL" = 1 ]; then FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
+  # M07: a cancel that comes when only the tidying steps are left (the changes are all done) is not taken
+  if [ "$CANCEL" = 1 ] && [ "${CANCEL_IGNORED:-0}" = 0 ] && late_steps_only "$i"; then
+    CANCEL_IGNORED=1 JOB[cancel_ignored]=yes; job_write
+    log "cancel requested after the changes were done (at ${S_ID[$i]}): not taken, the job finishes"
+  fi
+  if [ "$CANCEL" = 1 ] && [ "${CANCEL_IGNORED:-0}" = 0 ]; then FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   step_set "$i" running
   log "step $((i + 1))/${#S_ID[@]} ${S_ID[$i]}${S_NODE[$i]:+ [${S_NODE[$i]}]}${S_DB[$i]:+ [${S_DB[$i]}]}"
   FAIL_CODE="" FAIL_MSG=""

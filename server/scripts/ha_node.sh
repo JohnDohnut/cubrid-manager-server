@@ -812,12 +812,16 @@ node_apply_mark() {
   local f d
   d=$(apply_saved_dir)
   mkdir -p "$CUBRID/var" "$d" || return 1
-  for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do echo "$f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"; done > "$(apply_mark_file).tmp" \
-    && mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)" || return 1
+  # M14: every new copy is written first, then all are renamed: a failure leaves the old copies and mark as they were
   for f in $APPLY_SAVED_FILES; do
-    if [ -f "$CUBRID/conf/$f" ]; then cp -p "$CUBRID/conf/$f" "$d/$f.tmp" || return 1; else : > "$d/$f.tmp" || return 1; fi
-    mv -f "$d/$f.tmp" "$d/$f" || return 1
+    if [ -f "$CUBRID/conf/$f" ]; then cp -p "$CUBRID/conf/$f" "$d/$f.tmp" || { rm -f "$d"/*.tmp; return 1; }
+    else : > "$d/$f.tmp" || { rm -f "$d"/*.tmp; return 1; }
+    fi
   done
+  for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do echo "$f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"; done > "$(apply_mark_file).tmp" \
+    || { rm -f "$d"/*.tmp "$(apply_mark_file).tmp"; return 1; }
+  for f in $APPLY_SAVED_FILES; do mv -f "$d/$f.tmp" "$d/$f" || return 1; done
+  mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)" || return 1
   echo "MARKED $d"
 }
 # hb_restart : heartbeat stop, then heartbeat start (cub_master keeps running): the databases and replication processes
