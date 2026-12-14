@@ -1430,6 +1430,57 @@ nc_set() {   # nc_set <node> <code> <message>
 
 pf_note() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(one_line "$4")" >> "$JOB_DIR/preflight_failures"; }
 
+# pf_ports <new node> (U07): the HA ports between the nodes before anything changes. TCP cubrid_port_id from the new
+# node to the master (its cub_master answers) and from every existing node to the new node (a short listener there, or
+# its own cub_master); UDP ha_port_id from every existing node to the new node (the listener keeps what came). UDP
+# from the new node to the existing nodes cannot be tried (their cub_master holds the port): a warning, as is a check
+# that could not be made. Blocked: port_blocked (JOB port_blocked "<from> -> <to> <proto> <port>; ...").
+# The listener ends by itself after 90 s; one that could not be stopped is listed in listener_left
+pf_ports() {
+  local h=$1 tp up tag x out lst blocked="" nc="" got="" udp_to=- lt
+  tp=$(kv "${NODE_INFO[$h]}" CUBRID_PORT_ID); tp=${tp:-1523}; up=$HA_PORT_ID
+  tag="$TAG.$(epoch)"
+  on_node "$h" 30 0 port_probe "$MASTER_HOST" "$tp" - "$tag-$h"
+  case $OUT in
+    *"TCP ok"*) ;;
+    *"TCP fail"*) blocked+="$h -> $MASTER_HOST TCP $tp ($(printf '%s\n' "$OUT" | sed -n 's/^TCP fail //p' | head -1 | cut -c1-120)); " ;;
+    *) nc+="$h -> $MASTER_HOST TCP $tp ($(call_why)); " ;;
+  esac
+  on_node "$h" 30 0 port_listen "$tag" "$tp" "$up" 90; lst=$OUT
+  if [[ $lst == *"LISTEN "* ]]; then udp_to=$up
+  else nc+="the existing nodes -> $h UDP $up ($(printf '%s\n' "$lst" | sed -n 's/^LISTEN_NONE //p' | head -1)); "
+  fi
+  for x in $(existing_order); do
+    on_node "$x" 30 0 port_probe "$h" "$tp" "$udp_to" "$tag-$x"
+    case $OUT in
+      *"TCP ok"*) ;;
+      *"TCP fail"*) blocked+="$x -> $h TCP $tp ($(printf '%s\n' "$OUT" | sed -n 's/^TCP fail //p' | head -1 | cut -c1-120)); " ;;
+      *) nc+="$x -> $h TCP $tp ($(call_why)); " ;;
+    esac
+  done
+  if [[ $lst == *"LISTEN "* ]]; then
+    sleep 1
+    if on_node "$h" 30 0 port_listen_end "$tag" && [[ $OUT == *"STOPPED yes"* ]]; then got=$OUT
+    else
+      got=$OUT; lt="$h:$CUBRID/tmp/ha_port_listen.$tag (pid $(printf '%s\n' "$lst" | sed -n 's/^LISTEN //p'), ends by itself after 90 s)"
+      JOB[listener_left]+="${JOB[listener_left]:+; }$lt"; job_write
+      WARN+=("the port test listener on $h could not be stopped: $lt")
+    fi
+    for x in $(existing_order); do
+      [[ $got == *"GOT $tag-$x"* ]] || blocked+="$x -> $h UDP $up (nothing arrived); "
+    done
+  fi
+  nc+="$h -> the existing nodes UDP $up (their cub_master holds the port); "
+  WARN+=("$h: HA ports not checked: ${nc%; }")
+  if [ -n "$blocked" ]; then
+    JOB[port_blocked]+="${JOB[port_blocked]:+; }${blocked%; }"; job_write
+    pf_note "$h" "ports" port_blocked "${blocked%; }"
+    fail port_blocked "$h: HA ports between the nodes do not get through: ${blocked%; }"
+    return 1
+  fi
+  return 0
+}
+
 st_preflight() {   # <host>: L tries its backup folder; a new node its receiving folder (a small transfer),
                    # the folders the restore writes to and the replication log folder
   local h=$1 db need=0 p r bad=0 path anc st
@@ -1455,6 +1506,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     fail port_mismatch "$h: cubrid_port_id is ${np:-1523}, $L has ${mp:-1523}; they must be the same"
     return 1
   fi
+  pf_ports "$h" || return 1
   r=$(rbk_root "$h")
   local paths=() x
   for x in "$r" "${N_HOME[$h]}" $(for db in "${D[@]}"; do printf '%s %s ' "${NV[$h/$db]}" "${NLG[$h/$db]}"; done); do

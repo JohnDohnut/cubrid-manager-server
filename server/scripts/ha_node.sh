@@ -195,6 +195,79 @@ node_undo_file() {
   fi
 }
 
+# ---- U07: the HA ports between the nodes, tried before the job changes anything
+# a python found on the node (the listener); empty when none
+py_tool() { local c; for c in python3 /usr/libexec/platform-python python python2; do command -v "$c" >/dev/null 2>&1 && { command -v "$c"; return 0; }; done; return 1; }
+port_files() { printf '%s/tmp/ha_port_listen.%s' "$CUBRID" "$1"; }
+# node port_listen <tag> <tcp port|-> <udp port> <seconds>: a listener in the background for at most <seconds>: accepts
+# TCP connections on the port (unless something listens there already: "TCP_BUSY", then that one answers) and keeps
+# each UDP datagram's text. "LISTEN <pid>", or "LISTEN_NONE <why>" (no python, or the UDP port is taken)
+node_port_listen() {
+  local tag=$1 tp=$2 up=$3 secs=$4 py f st
+  f=$(port_files "$tag")
+  py=$(py_tool) || { echo "LISTEN_NONE no python on this node"; return 0; }
+  rm -f "$f.out" "$f.pid"
+  setsid "$py" -c '
+import socket, select, sys, time
+tp, up, secs, out = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+f = open(out, "a")
+def w(s):
+    f.write(s + "\n"); f.flush()
+ss = []
+if tp != "-":
+    try:
+        t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.bind(("", int(tp))); t.listen(16); ss.append(t)
+    except Exception as e:
+        w("TCP_BUSY %s" % e)
+try:
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("", up)); ss.append(u)
+except Exception as e:
+    w("UDP_BUSY %s" % e)
+w("READY")
+end = time.time() + secs
+while ss and time.time() < end:
+    for s in select.select(ss, [], [], 0.5)[0]:
+        if s.type == socket.SOCK_STREAM:
+            c, a = s.accept(); c.close()
+        else:
+            d, a = s.recvfrom(256); w("GOT %s" % d.decode("ascii", "replace").strip())
+w("END")
+' "$tp" "$up" "$secs" "$f.out" </dev/null >/dev/null 2>&1 &
+  echo $! > "$f.pid"
+  for st in 1 2 3 4 5 6 7 8 9 10; do grep -q '^READY' "$f.out" 2>/dev/null && break; sleep 0.3; done
+  grep '_BUSY' "$f.out" 2>/dev/null
+  if grep -q '^UDP_BUSY' "$f.out" 2>/dev/null || ! grep -q '^READY' "$f.out" 2>/dev/null; then
+    echo "LISTEN_NONE the UDP port $up cannot be listened on"; node_port_listen_end "$tag" >/dev/null; return 0
+  fi
+  echo "LISTEN $(cat "$f.pid")"
+}
+# node port_listen_end <tag>: stops the listener: the datagrams it got ("GOT <text>"), then "STOPPED yes|no"
+node_port_listen_end() {
+  local f pid
+  f=$(port_files "$1")
+  pid=$(cat "$f.pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; sleep 0.3; kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null; sleep 0.2; fi
+  grep '^GOT ' "$f.out" 2>/dev/null
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "STOPPED no (pid $pid)"; return 1; fi
+  rm -f "$f.out" "$f.pid"
+  echo "STOPPED yes"
+}
+# node port_probe <host> <tcp port|-> <udp port|-> <text>: "TCP ok" or "TCP fail <why>" (a connection in 5 s); the
+# UDP datagram <text> sent 3 times ("UDP sent": no answer comes back, the listener there says whether it came)
+node_port_probe() {
+  local h=$1 tp=$2 up=$3 txt=$4 out i
+  if [ "$tp" != - ]; then
+    if out=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$tp" 2>&1); then echo "TCP ok"
+    else echo "TCP fail ${out:-no connection in 5 s}" | tr '\n' ' '; echo; fi
+  fi
+  if [ "$up" != - ]; then
+    for i in 1 2 3; do timeout 3 bash -c 'printf "%s\n" "$2" > "/dev/udp/$0/$1"' "$h" "$up" "$txt" 2>/dev/null; sleep 0.2; done
+    echo "UDP sent"
+  fi
+}
+
 # node sha_files <path>... : "SHA <sha256> <path>", or "SHA - <path>" when it is not there
 node_sha_files() {
   local p
@@ -1154,6 +1227,9 @@ allowed() {
     dbtxt_put) tag_ok "$1" && names_ok "$2" && paths_ok "$3" "$5" && [[ $4 =~ ^[A-Za-z0-9._:-]+$ ]] && { [ -z "${6:-}" ] || { [[ $6 == file:* ]] && valid_path "${6#file:}"; }; } ;;
     dbtxt_add_hosts) tag_ok "$1" && [[ $2 =~ ^[A-Za-z0-9._,-]+$ ]] && { shift 2; names_ok "$@"; } ;;
     undo_file) is_conf "$1" && tag_ok "$2" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && tag_ok "$3"; }; } ;;
+    port_listen) [ $# -eq 4 ] && tag_ok "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 =~ ^[0-9]{1,5}$ && $4 =~ ^[0-9]{1,3}$ ]] ;;
+    port_listen_end) [ $# -eq 1 ] && tag_ok "$1" ;;
+    port_probe) [ $# -eq 4 ] && valid_name "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 == - || $3 =~ ^[0-9]{1,5}$ ]] && [[ $4 =~ ^[A-Za-z0-9._-]{1,128}$ ]] ;;
     sha_files) [ $# -ge 1 ] && { for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     undo_sha) [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && while [ $# -ge 2 ]; do is_conf "$1" && tag_ok "$2" || return 1; shift 2; done ;;
     drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
@@ -1199,6 +1275,9 @@ node_dispatch() {
     dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;
     undo_file) node_undo_file "$@" ;;
     sha_files) node_sha_files "$@" ;;
+    port_listen) node_port_listen "$@" ;;
+    port_listen_end) node_port_listen_end "$@" ;;
+    port_probe) node_port_probe "$@" ;;
     undo_sha) node_undo_sha "$@" ;;
     drop_backups) node_drop_backups "$@" ;;
     server_start) node_server_start "$@" ;;
