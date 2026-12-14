@@ -1272,7 +1272,7 @@ namespace
    * is typed at its prompt: it never goes into an argument, the environment or a file.
    * returns "ok", "partial" (not dba: other users' tables are not visible) or "failed"; *tables: owner.name list
    */
-  string pk_check (const string &db, const string &user, string &password, string *tables, string *msg)
+  string pk_check (const string &db, const string &user, string &password, string *tables, string *msg, int limit_sec)
   {
     const char *q = "select 'PKCHK|' || c.owner_name || '.' || c.class_name from db_class c where c.is_system_class = 'NO'"
 		    " and c.class_type = 'CLASS' and not exists (select 1 from db_index i where i.class_name = c.class_name"
@@ -1299,7 +1299,7 @@ namespace
       }
     string out;
     bool sent_pw = false, sent_q = false;
-    time_t end = time (NULL) + 30;
+    time_t end = time (NULL) + limit_sec;
     char buf[4096];
     while (time (NULL) < end)
       {
@@ -3723,6 +3723,9 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       /* primary key check with the screen's database logins: results only (no password) go to the job folder */
       string lines;
       Json::Value &acc = request["db_accounts"];
+      /* the request waits for these checks: all of them stay within 120 seconds (each one within 30), so the answer
+	 comes well before the HTTP server closes the connection (6 minutes); the accounts left are not checked */
+      time_t pk_end = time (NULL) + 120;
       for (Json::UInt i = 0; i < acc.size (); i++)
 	{
 	  Json::Value &a = acc[i];
@@ -3751,7 +3754,14 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	      wipe (pw);
 	      continue;
 	    }
-	  string tables, msg, st = pk_check (db, user, pw, &tables, &msg);
+	  long left = (long) (pk_end - time (NULL));
+	  if (left < 1)
+	    {
+	      lines += db + "\t" + "failed" + "\t" + "not checked: the primary key checks of this request took over 120 seconds" + "\n";
+	      wipe (pw);
+	      continue;
+	    }
+	  string tables, msg, st = pk_check (db, user, pw, &tables, &msg, left < 30 ? (int) left : 30);
 	  lines += db + "\t" + st + "\t" + (st == "failed" ? msg : tables) + "\n";
 	}
       if (!write_file (dir + "/pk_check", lines, 0600))
