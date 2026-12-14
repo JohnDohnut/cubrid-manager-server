@@ -3899,27 +3899,6 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     {
       return give_up_job_dir (why, 0);	/* the lock file of the job folder: why already says which and how */
     }
-  if (action == "rollback")
-    {
-      /* row 325: the request is noted in the job file first; a script that ends before it writes anything leaves
-	 the job as it was, and status says so (rollback_died_before_start) */
-      string jt, out, line;
-      read_file (dir + "/job", &jt);
-      std::istringstream jin (jt);
-      while (std::getline (jin, line))
-	{
-	  if (!line.empty () && line.compare (0, 22, "rollback_requested_at=") != 0)
-	    {
-	      out += line + "\n";
-	    }
-	}
-      out += "rollback_requested_at=" + std::to_string ((long) time (NULL)) + "\n";
-      if (!write_file (dir + "/job.tmp.request", out, 0600) || rename ((dir + "/job.tmp.request").c_str (), (dir + "/job").c_str ()) != 0)
-	{
-	  LOG_WARN ("ha_add_nodes: cannot note the rollback request in %s/job: %s", dir.c_str (), strerror (errno));
-	  unlink ((dir + "/job.tmp.request").c_str ());
-	}
-    }
   if (action == "plan" || action == "run")
     {
       if (mkdir (dir.c_str (), 0700) != 0)
@@ -4117,6 +4096,35 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	}
     }
   wipe (dba_pw.v);
+  /* row 325: a rollback is noted in its job file right before its script starts (removed again when it does not
+     start); a script that ends before it writes anything leaves the job as it was, and status says so
+     (rollback_died_before_start) */
+  auto note_rollback = [&] (bool on)
+  {
+    string jt, out, line;
+    read_file (dir + "/job", &jt);
+    std::istringstream jin (jt);
+    while (std::getline (jin, line))
+      {
+	if (!line.empty () && line.compare (0, 22, "rollback_requested_at=") != 0)
+	  {
+	    out += line + "\n";
+	  }
+      }
+    if (on)
+      {
+	out += "rollback_requested_at=" + std::to_string ((long) time (NULL)) + "\n";
+      }
+    if (!write_file (dir + "/job.tmp.request", out, 0600) || rename ((dir + "/job.tmp.request").c_str (), (dir + "/job").c_str ()) != 0)
+      {
+	LOG_WARN ("ha_add_nodes: cannot note the rollback request in %s/job: %s", dir.c_str (), strerror (errno));
+	unlink ((dir + "/job.tmp.request").c_str ());
+      }
+  };
+  if (action == "rollback")
+    {
+      note_rollback (true);
+    }
   pid_t watcher = -1;
   int exec_error = 0;
   spawn_opts so;
@@ -4132,6 +4140,10 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
   close_fd (&pw_pipe[0]);
   int st = 0;
   bool spawned = pid > 0 && child_ended (pid, &st, true) != 0 && watcher > 0 && exec_error == 0;
+  if (!spawned && action == "rollback")
+    {
+      note_rollback (false);
+    }
   string watcher_start = spawned ? proc_start (watcher) : "";
   bool started = false, watching = spawned;
   if (spawned)
