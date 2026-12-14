@@ -1075,6 +1075,11 @@ hosts_step() {
   added=$(printf '%s\n' "$OUT" | sed -n 's/^ADDED //p'); was=$(printf '%s\n' "$OUT" | sed -n 's/^WAS //p')
   master=$(printf '%s\n' "$OUT" | sed -n 's/^MASTER //p'); broker=$(printf '%s\n' "$OUT" | sed -n 's/^BROKER //p')
   log "$h cubrid_hosts.conf: added ${added:-nothing}, use_user_hosts was ${was:-no}"
+  # row 200: the names were loaded, but a node not yet in HA cannot try its peer: said in the plan's warnings and log
+  if [[ $OUT == *"PRETEST settings_only"* ]]; then
+    WARN+=("$h: cubrid_hosts.conf was loaded, but the peer name could not be tried there (HA is not on yet): it is tried when HA starts")
+    log "$h: the new cubrid_hosts.conf loaded; the peer name was not tried (ha_mode is not on there yet)"
+  fi
   # the full restart restarts this node's cub_master and broker: nothing left pending
   [ "$FULL_RESTART" = 1 ] && fr_existing "$h" && return 0
   [ -n "$added" ] || ! is_yes "$was" || return 0
@@ -1429,6 +1434,7 @@ action_for() {
     not_writable) echo "Give the account write permission there or another folder" ;;
     no_response) echo "Check on the node whether the command still runs" ;;
     no_answer) echo "Check the network and the node" ;;
+    unreachable) echo "Check that the node is up and that its sshd answers this server, then run again" ;;
     master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
     repl_not_verified) echo "The new node does not copy or apply the master's log: check its heartbeat status and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back or start replication there" ;;
     repl_not_caught_up) echo "The new node copies but did not catch up in time: check the network and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back, or check again later with a longer repl_verify_sec" ;;
@@ -1790,6 +1796,12 @@ st_send_backup() {   # <no> <host> <db>
   fi
   undo_add "$no" "$h" remove "$dst"
   on_node "$h" 60 0 mkdir "$dst" || { fail transfer_failed "$h: cannot create $dst"; return 1; }
+  # row 218: the restore needs the backup information file and a backup volume; one that is not there fails here, not
+  # hours later at the restore
+  [ -f "${DB_LOG[$db]}/${db}_bkvinf" ] || { fail transfer_failed "$db: the backup information file ${DB_LOG[$db]}/${db}_bkvinf is not there (cubrid backupdb writes it): nothing can be restored from this backup"; return 1; }
+  local vols=0
+  for f in "$src"/*; do [ -f "$f" ] && [ "$(basename "$f")" != backup.out ] && vols=$((vols + 1)); done
+  [ "$vols" -gt 0 ] || { fail transfer_failed "$db: no backup volume in $src"; return 1; }
   for f in "$src"/* "${DB_LOG[$db]}/${db}_bkvinf"; do
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = backup.out ] && continue
