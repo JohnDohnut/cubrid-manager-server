@@ -3012,6 +3012,69 @@ ext_ha_apply_config (Json::Value &request, Json::Value &response)
   return ha_job (request, response, true);
 }
 
+/*
+ * The general HA and database tasks (ha_start, ha_stop, startdb, saving cubrid.conf, ...) ask this before they run.
+ * Refused while (a) this host's job lock is held (the same test the jobs use; a job that runs here, or stopped holding
+ * the lock), or (b) this node's HA group lock has a line: a job of the group, run from this or another host. A node
+ * cannot ask another host for its job's state, so a line an ended job left behind refuses too; ignore_uuid (the
+ * caller asked that job's host and it holds nothing) passes that one line only, never (a).
+ */
+bool
+ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
+{
+  string root = jobs_root (), ll, gl, why;
+  read_file (root + "/lock", &ll);
+  if (lock_in_use (ll, "", &why))
+    {
+      std::istringstream in (ll);
+      string w, u, a;
+      in >> w >> u >> a;
+      std::map<string, string> job = valid_uuid (u) ? key_values (state_of (root + "/" + u, "job"))
+	: std::map<string, string> ();
+      char h[256] = "";
+      gethostname (h, sizeof (h) - 1);
+      info->owner = u;
+      info->host = h;
+      info->task = job["task"].empty () ? string ("ha_add_nodes") : job["task"];
+      info->since = w == "starting" ? a : job["started_at"];
+      info->local = true;
+      info->why = why;
+      return true;
+    }
+  read_file (root + "/group_lock", &gl);
+  std::istringstream gs (gl);
+  string gh, gu, gt, ge;
+  gs >> gh >> gu >> gt >> ge;
+  if (gu.empty () || gu == ignore_uuid)
+    {
+      return false;
+    }
+  info->owner = gu;
+  info->host = gh;
+  info->task = gt;
+  info->since = ge;
+  info->local = false;
+  info->why = "this node's HA group lock has a line of job " + gu + " (" + gt + ", run from " + gh + ")";
+  return true;
+}
+
+string
+ha_job_lock_note (const ha_job_lock_info &info)
+{
+  string n = "refused: an HA job holds the HA group lock: " + info.why + ". Wait until that job ends, or roll it back if "
+	     "it stopped without finishing. ";
+  if (info.local)
+    {
+      return n + "If the job cannot be rolled back, remove its lock first with force_unlock (ha_add_nodes "
+	     "action=force_unlock uuid=" + info.owner + " confirm=yes on this host, or Force unlock in the web manager); "
+	     "then start HA and try again.";
+    }
+  return n + "If that job has ended and only its line is left on this node, remove the line with force_unlock of that "
+	 "job on this node (ha_add_nodes action=force_unlock uuid=" + info.owner + " confirm=yes, or Force unlock in the "
+	 "web manager), or empty $CUBRID/tmp/ha_add_nodes/group_lock here after making sure that job no longer runs; "
+	 "then try again.";
+}
+
 /* the first line of a lock file, cleared under flock when its second word is uuid; true when it was */
 static bool
 clear_lock_line (const string &path, const string &uuid)
@@ -3038,7 +3101,8 @@ clear_lock_line (const string &path, const string &uuid)
 
 /*
  * action=force_unlock (both tasks; uuid, confirm=yes): the way out when a job keeps the HA lock and its rollback
- * cannot finish, after the user brought HA back by hand. Refused while the job's script runs. This host's lock line
+ * cannot finish. It comes before HA is started by hand: while the lock is held the general HA tasks are refused
+ * (ha_job_lock_refuses ()). Refused while the job's script runs. This host's lock line
  * of the job and its HA group lock line here are removed, and the job is marked force_unlocked (it holds nothing any
  * more; nothing of it is undone). No node is logged in to, so it works with a node down: the job's group lock lines
  * on the other nodes stay, and the next job of the group finds them, asks this host for the job's state
@@ -3055,8 +3119,31 @@ ha_force_unlock (Json::Value &request, Json::Value &response)
   string root = jobs_root (), dir = root + "/" + uuid, data = state_of (dir, "job");
   if (data.empty ())
     {
-      response["error"] = "no_such_job";
-      return fail_resp (response, "no such job: " + uuid);
+      /* another node of the job (it ran from elsewhere): only this node's HA group lock line of it, which refuses
+         the general HA tasks here (ha_job_lock_refuses ()) */
+      string gl, gh, gu;
+      read_file (root + "/group_lock", &gl);
+      std::istringstream gs (gl);
+      gs >> gh >> gu;
+      if (gu != uuid)
+	{
+	  response["error"] = "no_such_job";
+	  return fail_resp (response, "no such job: " + uuid);
+	}
+      if (req_str (request, "confirm") != "yes")
+	{
+	  response["error"] = "confirm_required";
+	  response["lock_host"] = gh;
+	  return fail_resp (response, "this node only has the HA group lock line of job " + uuid + " (run from " + gh
+			    + "): make sure that job ended there and holds nothing (its status), then give confirm=yes");
+	}
+      bool glock = clear_lock_line (root + "/group_lock", uuid);
+      response["uuid"] = uuid;
+      response["job_status"] = "group_lock_line_removed";
+      response["lock_host"] = gh;
+      response["lock_removed"] = false;
+      response["group_lock_removed"] = glock;
+      return build_server_header (response, ERR_NO_ERROR, "none");
     }
   std::map<string, string> job = key_values (data);
   if (!job["pid_start"].empty () && proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"])
@@ -3086,7 +3173,8 @@ ha_force_unlock (Json::Value &request, Json::Value &response)
     + "\nforce_unlocked_at=" + std::to_string ((long) time (NULL))
     + "\nerror_action=The HA lock of this job was removed by force_unlock; nothing of the job was undone by it. "
     "Its HA group lock lines on the other nodes ($CUBRID/tmp/ha_add_nodes/group_lock there) are taken over by the "
-    "next job with confirm clear_stale_locks\n";
+    "next job with confirm clear_stale_locks, or removed with force_unlock of this job on each of those nodes. Start HA "
+    "by hand now where it should run\n";
   if (!write_file (dir + "/job", out, 0600))
     {
       return fail_resp (response, string ("cannot write the job file: ") + strerror (errno));

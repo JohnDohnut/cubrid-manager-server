@@ -2107,7 +2107,7 @@ group_start() {
   shift 2
   specs=()
   for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
-  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (start it by hand from the node that has the newest data)"; return 1; fi
+  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (remove this job's lock with force_unlock first, then start it by hand from the node that has the newest data)"; return 1; fi
   # skipped only when the status surely shows no HA there; no answer stops it anyway (down is idempotent)
   ha_surely_off() { on_node "$1" 60 0 hb_status; [ "$RC" = 0 ] && [[ $OUT != *"HA-Node Info"* ]]; }
   mh=${specs[0]%%/*}
@@ -3627,15 +3627,16 @@ hold_lock() {
     local gs
     gs=$(awk -F'\t' '$1 == "U" && $5 == "group_start" { print $4; exit }' "$UNDO" 2>/dev/null); gs=${gs:-$MASTER_HOST}
     if [ -n "$gs" ] && is_abandoned "$gs"; then
-      a+=" and the old master $gs was left out of the rollback, so the rollback does not start the group: start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
+      a+=" and the old master $gs was left out of the rollback, so the rollback does not start the group: remove this job's lock first (force_unlock, below), then start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
     else
       a+=": roll this job back (action rollback) to start it again from the old master"
     fi
   else
     a="This job keeps the HA lock until it is rolled back (action rollback): $1"
   fi
-  # the way out when the rollback cannot finish although HA was brought back by hand
-  local u="If the rollback cannot finish after HA was checked and brought back by hand on every node: action force_unlock with confirm yes (nothing is undone by it); without the manager, on $L set status=force_unlocked and lock_held=no in \$CUBRID/tmp/ha_add_nodes/$UUID/job and empty \$CUBRID/tmp/ha_add_nodes/lock, then remove the line of job $UUID from \$CUBRID/tmp/ha_add_nodes/group_lock on every node of the job"
+  # the way out when the rollback cannot finish: the lock goes first (while it is held the manager refuses HA start,
+  # stop and the setting saves), then HA is started by hand
+  local u="If the rollback cannot finish: check HA on every node, then remove the lock first with action force_unlock and confirm yes (nothing is undone by it; while the lock is held the manager refuses HA start, stop and saving the HA settings); without the manager, on $L set status=force_unlocked and lock_held=no in \$CUBRID/tmp/ha_add_nodes/$UUID/job and empty \$CUBRID/tmp/ha_add_nodes/lock, then remove the line of job $UUID from \$CUBRID/tmp/ha_add_nodes/group_lock on every node of the job; then start HA by hand where it should run"
   JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}. $u"
 }
 
@@ -3672,7 +3673,7 @@ rb_incomplete() {
   elif [ -n "$RB_FAILS" ]; then
     JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}): fix the cause on that node (cubrid heartbeat status, the logs in \$CUBRID/log), then roll this job back again; what was undone is skipped and the rest (unrestored) is tried again"
   elif [ -n "$RB_HA_NODES" ]; then
-    JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start"
+    JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there (the manager's HA start is refused while this job holds the lock), then roll this job back again (it only checks HA again and lets the lock go)"
   else
     JOB[error_action]=$(action_for rollback_incomplete)
   fi
@@ -4119,7 +4120,7 @@ if [ $rb = 0 ]; then
     JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
     # as a rollback by hand in the same case (rollback_incomplete): the lock stays until HA runs again there and
     # the job is rolled back once more (the error stays the run's own cause)
-    JOB[error_action]="Every change was undone automatically, but HA does not run on ${RB_HA_NODES:-$RB_FAIL_NODE}: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start, then roll this job back (it only checks HA again and lets the lock go)"
+    JOB[error_action]="Every change was undone automatically, but HA does not run on ${RB_HA_NODES:-$RB_FAIL_NODE}: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there (the manager's HA start is refused while this job holds the lock), then roll this job back (it only checks HA again and lets the lock go)"
     [ "${JOB[lock_held]:-}" = yes ] || hold_lock "HA has to run again on ${RB_HA_NODES:-$RB_FAIL_NODE} first"
     finish rollback_failed
   fi

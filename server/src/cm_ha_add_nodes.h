@@ -31,6 +31,16 @@ int ext_ha_add_nodes (Json::Value &request, Json::Value &response);
 int ext_ha_apply_config (Json::Value &request, Json::Value &response);
 int ext_ha_add_nodes_status (Json::Value &request, Json::Value &response);
 int ext_ha_add_nodes_cancel (Json::Value &request, Json::Value &response);
+
+#include <string>
+/* an HA job lock that refuses the general HA and database tasks on this host (see ha_job_lock_refuses ()) */
+struct ha_job_lock_info
+{
+  std::string owner, host, task, since, why;
+  bool local;
+};
+bool ha_job_lock_refuses (const std::string &ignore_uuid, ha_job_lock_info *info);
+std::string ha_job_lock_note (const ha_job_lock_info &info);
 #endif
 
 #endif /* _CM_HA_ADD_NODES_H_ */
