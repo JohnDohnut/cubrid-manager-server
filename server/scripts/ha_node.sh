@@ -984,6 +984,7 @@ node_exists() {   # a missing log copy folder of a node in the HA lists now is o
   for p in "$@"; do
     if [ -e "$p" ]; then echo "EXISTS $p"; else echo "MISSING $p"; is_copy_dir "$p" && journal_add "$p"; fi
   done
+  return 0
 }
 # old_copies check|remove <path>... : the log copy folders an earlier node of a name being added left on this node
 # (<copy base>/<db>_<node>, see is_old_copy_path). check: "OLD <path> <folder 0|1> <copy log <db>_lgat 0|1> <processes>"
