@@ -4405,6 +4405,14 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
      overwrite_changed kept them first as changed_kept "host:<path>.changed.<tag> ...") */
   response["changed_files"] = job["changed_files"];
   response["changed_kept"] = job["changed_kept"];
+  /* U12: nodes that started HA by themselves while a full restart had the group stopped ("host:state ...", stopped
+     again before the old master started); U16: who does not see whom in heartbeat (nodes_not_seen); U07: the HA ports
+     that did not get through between the nodes ("<from> -> <to> <proto> <port> (...); ..."), and a port test listener
+     that could not be stopped */
+  response["self_started"] = job["self_started"];
+  response["nodes_not_seen"] = job["nodes_not_seen"];
+  response["port_blocked"] = job["port_blocked"];
+  response["listener_left"] = job["listener_left"];
   /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {
