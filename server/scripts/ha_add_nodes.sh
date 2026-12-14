@@ -3961,7 +3961,8 @@ group_lock() {
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
     REACH_NOTE=""
-    on_node "$h" 60 0 glock "$op" "$L" "$UUID" "$task" || { gl_refused_free; fail precheck_failed "$h: cannot read the HA group lock: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+    # M10: the node's own answer is the reason (the release of the lines taken so far must not replace it)
+    on_node "$h" 60 0 glock "$op" "$L" "$UUID" "$task" || { local gw; gw=$(one_line "$OUT" | cut -c1-200); gl_refused_free; fail precheck_failed "$h: cannot use the HA group lock: $gw"; return 1; }
     if [[ $OUT == *GLOCK_OK* ]]; then [ "$op" = take ] && GL_TAKEN+=("$h"); continue; fi
     line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1)
     read -r oh ou ot _ <<< "$line"
