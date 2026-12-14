@@ -2030,6 +2030,7 @@ wait_active() {
     [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ] && { OUT="cancelled"; rm -f "$f"; return 130; }
     if [ $(( $(epoch) - since )) -ge "$idle" ]; then
       OUT="not active: ${waiting[*]}; nothing changed for $idle s ($(one_line "$m" | cut -c1-200))"
+      [ "${hrc:-0}" = 0 ] || OUT+="; its last heartbeat status gave no usable answer (exit $hrc)"
       rm -f "$f"; return 1
     fi
     if [ $(( $(epoch) - began )) -ge "$cap" ]; then
@@ -2049,7 +2050,7 @@ wait_active() {
 # what happened; FR_STALL (job file: stalled_*) records it. 130: cancelled.
 # FR_ALSO_WATCH: the other nodes of the group, stopped now (U12): watched as well while the old master is not active;
 # one that became master or to-be-master on its own (a reboot: cubrid service start) is stopped with the others
-FR_ALSO_WATCH=()
+FR_ALSO_WATCH=() FR_MASTER_BGTAG=""   # FR_MASTER_BGTAG: the tag of the old master's background heartbeat start
 fr_wait_master() {
   local idle=$1 mh=$2 dbs=() rc c stopped="" note
   IFS=, read -ra dbs <<< "$3"
@@ -2063,7 +2064,7 @@ fr_wait_master() {
   local when="while $mh (the old master) was not active"
   if [ $rc = 0 ] && [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rc=2; when="right after $mh (the old master) was seen active"; }; fi
   WA_WATCH=()
-  [ $rc = 0 ] && return 0
+  [ $rc = 0 ] && { FR_MASTER_BGTAG=""; return 0; }
   if [ $rc = 130 ]; then
     # cancelled while waiting (M01): the nodes started with it are stopped as well, so none of them runs unwatched
     for c in "$@"; do
@@ -2078,12 +2079,26 @@ fr_wait_master() {
     [[ " $* " == *" $c "* ]] || set -- "$@" "$c"
   else note="$mh (the old master) did not become active: $OUT"
   fi
+  local unstopped=""
   for c in "$@"; do
-    on_node "$c" 600 0 ha_stop && stopped+="${stopped:+ }$c" || note+="; $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"
+    if on_node "$c" 600 0 ha_stop; then stopped+="${stopped:+ }$c"
+    else note+="; $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
+    fi
   done
-  JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped; job_write
+  # M06: why the old master did not get there, from its own heartbeat start (its output and exit status)
+  if [ -n "${FR_MASTER_BGTAG:-}" ]; then
+    on_node "$mh" 30 0 ha_start_result "$FR_MASTER_BGTAG"
+    case $OUT in
+      RUNNING*) note+="; cubrid heartbeat start on $mh still runs" ;;
+      *"RC "*) note+="; cubrid heartbeat start on $mh ended with $(printf '%s\n' "$OUT" | sed -n 's/^RC //p' | tail -1): $(printf '%s\n' "$OUT" | grep -v '^RC ' | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)" ;;
+      *) note+="; the end of cubrid heartbeat start on $mh could not be read ($(call_why))" ;;
+    esac
+  fi
+  FR_MASTER_BGTAG=""
+  # the nodes that may still run HA (their stop failed): a field of their own (row 254)
+  JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write
   [ -n "$WA_TAKEOVER" ] && log "full start: $note: its HA was stopped"
-  OUT="$note. The nodes started with it were stopped (${stopped:-none}), the others were not started, and $mh is left as it is"
+  OUT="$note. The nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}, the others were not started, and $mh is left as it is"
   return 1
 }
 
@@ -2145,6 +2160,7 @@ st_full_wait_master() {
   local rc i with=()
   # the nodes started with the old master (full_start_new steps)
   for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_new ] && with+=("${S_NODE[$i]}"); done
+  for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_master ] && FR_MASTER_BGTAG="$TAG.$((i + 1))"; done
   # the existing nodes, still stopped, are watched too (U12)
   FR_ALSO_WATCH=(); for i in $(existing_order); do [ "$i" = "$MASTER_HOST" ] || FR_ALSO_WATCH+=("$i"); done
   fr_wait_master "$IDLE_SEC" "$MASTER_HOST" "$(join_by , "${D[@]}")" "${with[@]}"; rc=$?
@@ -2313,6 +2329,7 @@ group_start() {
     bgs+=("$h")
     break
   done
+  FR_MASTER_BGTAG=$bgtag
   FR_ALSO_WATCH=(); for s in "${specs[@]:1}"; do h=${s%%/*}; [[ " ${bgs[*]} " == *" $h "* ]] || FR_ALSO_WATCH+=("$h"); done
   fr_wait_master "$idle" "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || return 1
   JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write

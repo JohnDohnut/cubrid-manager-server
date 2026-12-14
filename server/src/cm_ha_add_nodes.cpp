@@ -4410,6 +4410,11 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
      that did not get through between the nodes ("<from> -> <to> <proto> <port> (...); ..."), and a port test listener
      that could not be stopped */
   response["self_started"] = job["self_started"];
+  /* master_start_stalled: the node that became master or to-be-master while the old master waited ("<host> <state>
+     <time>"), the nodes started with it that were stopped, and those whose stop failed (their HA may still run) */
+  response["stalled_takeover"] = job["stalled_takeover"];
+  response["stalled_stopped_nodes"] = job["stalled_stopped_nodes"];
+  response["stalled_unstopped"] = job["stalled_unstopped"];
   response["nodes_not_seen"] = job["nodes_not_seen"];
   response["port_blocked"] = job["port_blocked"];
   response["listener_left"] = job["listener_left"];
