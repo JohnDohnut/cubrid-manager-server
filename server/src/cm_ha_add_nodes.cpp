@@ -4515,6 +4515,7 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["apply_none"] = job["apply_none"];
   response["plan_changed"] = job["plan_changed"];
   response["fr_changed"] = job["fr_changed"];
+  response["sa_utilities"] = job["sa_utilities"];	/* M11: the stand-alone utilities that refused the job */
   /* master_start_stalled: the node that became master or to-be-master while the old master waited ("<host> <state>
      <time>"), the nodes started with it that were stopped, and those whose stop failed (their HA may still run) */
   response["stalled_takeover"] = job["stalled_takeover"];

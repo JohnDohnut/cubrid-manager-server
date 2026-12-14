@@ -639,6 +639,7 @@ st_precheck() {
   on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
   NODE_INFO[$L]=$OUT
   [ -z "$(kv "$OUT" SERVERS_ERROR)" ] || { fail precheck_failed "cannot read which databases run here (cubrid server status: $(kv "$OUT" SERVERS_ERROR))"; return 1; }
+  SA_L_SERVERS=$(kv "$OUT" SERVERS)
   VERSION=$(kv "$OUT" VERSION)
   [ -n "$VERSION" ] || { fail precheck_failed "cannot read the CUBRID version here"; return 1; }
   local mode db dbtxt="$CUBRID_DATABASES/databases.txt" i x
@@ -1112,6 +1113,21 @@ all_names() { printf '%s ' "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; }
 
 # earlier_busy <host>: a command that an earlier job stopped without an answer (its lost_actions) still runs there
 # (for example a backupdb after a time limit): refused, so two of them do not run at once
+# sa_check <host> <running databases>... (M11): a utility in stand-alone mode on a database this job stops, restores or
+# starts again there (the HA databases, and those that run) refuses the job (sa_utility_running, the list in JOB)
+SA_L_SERVERS=""
+sa_check() {
+  local h=$1 dbs line list=""
+  shift
+  dbs=$(printf '%s\n' "${D[@]}" "$@" | grep -v '^$' | sort -u | tr '\n' ' ')
+  [ -n "${dbs// /}" ] || return 0
+  on_node "$h" 60 0 sa_utils $dbs || { log "$h: the stand-alone utilities could not be listed: $(call_why)"; return 0; }
+  while read -r w db pid rest; do [ "$w" = SA ] && list+="${list:+; }$h: $db (pid $pid: $rest)"; done <<< "$OUT"
+  [ -z "$list" ] && return 0
+  JOB[sa_utilities]+="${JOB[sa_utilities]:+; }$list"; job_write
+  fail sa_utility_running "a utility runs in stand-alone mode on a database this job stops or starts: $list"
+  return 1
+}
 earlier_busy() {
   local h=$1 d st la e eh act rest av=() list=()
   for d in "${JOB_DIR%/*}"/*/; do
@@ -1289,6 +1305,9 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   fi
   NODE_INFO[$h]=$OUT
   [ -z "$(kv "$OUT" SERVERS_ERROR)" ] || { fail precheck_failed "$h: cannot read which databases run there (cubrid server status: $(kv "$OUT" SERVERS_ERROR))"; return 1; }
+  local ni=$OUT
+  sa_check "$h" $(kv "$ni" SERVERS) || return 1
+  OUT=$ni
   [ "$(kv "$OUT" HOSTNAME)" = "$h" ] || { fail precheck_failed "$h: its host name is $(kv "$OUT" HOSTNAME); the HA node name must be the same"; return 1; }
   [ -n "$(kv "$OUT" CUBRID)" ] || { fail cubrid_not_found "$h: CUBRID was not found for this account"; return 1; }
   [ "$(kv "$OUT" VERSION)" = "$VERSION" ] || { fail version_mismatch "$h: CUBRID $(kv "$OUT" VERSION), this server $VERSION"; return 1; }
@@ -1418,6 +1437,7 @@ action_for() {
     state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
     plan_changed) echo "Open the plan again (the settings or the nodes changed since): check what each node does now, then run with the new plan" ;;
     abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
+    sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
     port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
     cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
@@ -1529,6 +1549,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
   local h=$1 db need=0 p r bad=0 path anc st
   if [ "$h" = "$L" ]; then
     earlier_busy "$L" || return 1
+    sa_check "$L" $SA_L_SERVERS || return 1
     # this server too, then one refusal with the findings of every node (the existing nodes were checked in S2)
     stale_copies "$L" "$LOCAL_STATE" || return 1
     stale_report || return 1
@@ -4372,6 +4393,8 @@ if [ "$MODE" = apply ]; then
     JOB[error]=cancelled JOB[message]="cancelled while the changed settings were read: nothing was changed on the nodes"
     JOB[error_action]="Nothing was changed: run the plan again when needed"; finish cancelled
   fi
+  # M11: this server too (a settings apply has no preflight step)
+  sa_check "$L" $SA_L_SERVERS || { JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
   ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
   build_steps
   for i in "${!ki[@]}"; do

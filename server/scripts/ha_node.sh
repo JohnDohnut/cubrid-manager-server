@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261214.2
+SCRIPT_VERSION=5.0.0-20261214.3
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -275,6 +275,26 @@ node_port_probe() {
     for i in 1 2 3; do timeout 3 bash -c 'printf "%s\n" "$2" > "/dev/udp/$0/$1"' "$h" "$up" "$txt" 2>/dev/null; sleep 0.2; done
     echo "UDP sent"
   fi
+}
+
+# node sa_utils <db>... (M11): this account's utilities in stand-alone mode (-S, --SA-mode, restoredb) on one of those
+# databases: "SA <db> <pid> <command line>"
+node_sa_utils() {
+  local f c db tok sa want=" $* "
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    case ${f#/proc/} in "$$"|"$PPID"|"$BASHPID") continue ;; esac
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *" cub_admin "*|*"/cub_admin "*|" cubrid "*|*"/cubrid "*|" csql "*|*"/csql "*|*"/cub_admin"|*" cub_admin") ;; *) continue ;; esac
+    sa=0
+    case " $c " in *" -S "*|*" --SA-mode "*|*" restoredb "*) sa=1 ;; esac
+    [ $sa = 1 ] || continue
+    for tok in $c; do
+      db=${tok%%@*}
+      [[ $want == *" $db "* ]] && { echo "SA $db ${f#/proc/} $(printf '%s' "$c" | cut -c1-200)"; break; }
+    done
+  done
+  return 0
 }
 
 # node sha_files <path>... : "SHA <sha256> <path>", or "SHA - <path>" when it is not there
@@ -1275,6 +1295,7 @@ allowed() {
     port_listen) [ $# -eq 4 ] && tag_ok "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 =~ ^[0-9]{1,5}$ && $4 =~ ^[0-9]{1,3}$ ]] ;;
     port_listen_end) [ $# -eq 1 ] && tag_ok "$1" ;;
     port_probe) [ $# -eq 4 ] && valid_name "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 == - || $3 =~ ^[0-9]{1,5}$ ]] && [[ $4 =~ ^[A-Za-z0-9._-]{1,128}$ ]] ;;
+    sa_utils) names_ok "$@" ;;
     sha_files) [ $# -ge 1 ] && { for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     undo_sha) [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && while [ $# -ge 2 ]; do is_conf "$1" && tag_ok "$2" || return 1; shift 2; done ;;
     drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
@@ -1320,6 +1341,7 @@ node_dispatch() {
     dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;
     undo_file) node_undo_file "$@" ;;
     sha_files) node_sha_files "$@" ;;
+    sa_utils) node_sa_utils "$@" ;;
     port_listen) node_port_listen "$@" ;;
     port_listen_end) node_port_listen_end "$@" ;;
     port_probe) node_port_probe "$@" ;;
