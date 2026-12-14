@@ -995,7 +995,7 @@ name_check() {
   done
   for k in "${H_NAMES[@]}"; do valid_name "${H_DISP[$k]}" && ask+=("${H_DISP[$k]}"); done
   for h in "${all[@]}"; do
-    if ! on_node "$h" 60 0 getent_ips "${ask[@]}"; then WARN+=("$h: the names could not be looked up there: $(one_line "$OUT" | cut -c1-200)"); continue; fi
+    if ! on_node "$h" 60 0 getent_ips "${ask[@]}"; then WARN+=("$h: the names could not be looked up there: $(w=$(call_why); [ "$CANCEL_KILLED" = 1 ] && w="cancelled"; printf '%s' "${w:-no output, exit $RC}")"); continue; fi
     while read -r x n ip; do [ "$x" = IP ] && [ "$ip" != - ] && byn["$h ${n,,}"]=$ip; done <<< "$OUT"
   done
   for k in "${H_NAMES[@]}"; do
@@ -1252,7 +1252,7 @@ node_login_check() {
          elif [ $rc -eq 126 ] || [ $rc -eq 127 ]; then fail remote_shell_failed "$h: the account's login shell cannot run a command ($rc)"
          elif [ $rc -eq 124 ]; then fail no_answer "$h: no answer from a test login in 60 s"
          elif [ $rc -eq 255 ] && ! ssh_alive "$h"; then fail connection_lost "$h: the connection broke"
-         else fail ssh_failed "$h: $(one_line "$out" | tail -c 200)"
+         else fail ssh_failed "$h: $(o=$(one_line "$out" | tail -c 200); printf '%s' "${o:-no output, exit $rc}")"
          fi ;;
     esac
     return 1
