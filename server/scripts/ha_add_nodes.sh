@@ -473,22 +473,36 @@ on_node() {
   return "${RC:-1}"
 }
 
-# send_file <host> <local file> <remote file> : through the node's recv (size and sha256 compared there); a broken
-# transfer continues from what arrived, up to 3 times while the connection is there
+# send_file <host> <local file> <remote file> : through the node's recv (size and sha256 compared there). U11: one
+# try's time limit follows the file's size (three times its time at the transfer limit, 16 MB/s without one; at least
+# 6 hours). A try that broke off or ran out of time goes on from what arrived (--append) while the connection is there
+# and the tries get further; three tries in a row without progress (or 10 in all) fail
 send_file() {
-  local h=$1 f=$2 dst=$3 size sum try off=0 mode=()
+  local h=$1 f=$2 dst=$3 size sum off=0 last=0 stuck=0 tries=0 mode=() lim rate a to
   size=$(wc -c < "$f" | tr -d ' '); sum=$(sha256sum "$f" | cut -d' ' -f1)
-  for try in 1 2 3; do
+  rate=$(( TRANSFER_MB > 0 ? TRANSFER_MB * 1048576 : 16777216 ))
+  lim=$(( size / rate * 3 )); [ "$lim" -ge 21600 ] || lim=21600
+  while :; do
     FEED_DATA=$f FEED_FROM=$off
-    on_node "$h" 21600 1 recv "$dst" "$size" "$sum" "${mode[@]}" && return 0
+    on_node "$h" "$lim" 1 recv "$dst" "$size" "$sum" "${mode[@]}" && return 0
     [ "$CANCEL_KILLED" = 1 ] && return 130
-    { [ "$TIMED_OUT" = 1 ] || [ "$CONN_LOST" = 1 ]; } && return 1
+    [ "$CONN_LOST" = 1 ] && return 1
+    tries=$((tries + 1)) to=$TIMED_OUT
+    # what arrived, read twice: a receiver whose input was cut ends at once; one that still writes is not added to
+    sleep 1
+    on_node "$h" 60 0 recv_size "$dst" || return 1
+    a=$(printf '%s\n' "$OUT" | sed -n 's/^SIZE //p'); a=${a:-0}
+    sleep 2
     on_node "$h" 60 0 recv_size "$dst" || return 1
     off=$(printf '%s\n' "$OUT" | sed -n 's/^SIZE //p'); off=${off:-0}
-    if [ "$off" -gt 0 ] && [ "$off" -lt "$size" ]; then mode=(--append); else off=0 mode=(); fi
-    log "$h: transfer of $f continues from byte $off"
+    [ "$a" = "$off" ] || { OUT="the receiver on $h still writes after its try ended"; return 1; }
+    if [ "$off" -gt "$last" ] && [ "$off" -lt "$size" ]; then stuck=0 last=$off
+    else stuck=$((stuck + 1))
+    fi
+    if [ "$off" -gt 0 ] && [ "$off" -lt "$size" ]; then mode=(--append); else off=0 last=0 mode=(); fi
+    [ "$stuck" -lt 3 ] && [ "$tries" -lt 10 ] || return 1
+    log "$h: transfer of $f continues from byte $off (the last try $([ "$to" = 1 ] && echo "ran out of its $lim s" || echo "broke off"))"
   done
-  return 1
 }
 
 kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1; }
