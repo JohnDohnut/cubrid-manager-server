@@ -1189,7 +1189,7 @@ stale_copies() {
   local -A d_there=() d_procs=() d_row=()
   for x in "${NEW_SLAVES[@]}"; do for db in "${D[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done; done
   [ ${#p[@]} -eq 0 ] && return 0
-  on_node "$h" 60 0 old_copies check "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+  on_node "$h" 60 0 old_copies check "${p[@]}" || { fail precheck_failed "$h: cannot check the log copy folders: $(call_why)"; return 1; }
   while IFS= read -r ln; do
     case $ln in
       "OLD "*) read -r _ x dir lg n <<< "$ln"; d_there[$x]=$dir; d_procs[$x]=$n ;;
@@ -1198,7 +1198,7 @@ stale_copies() {
   done <<< "$OUT"
   for db in "${D[@]}"; do
     p=(); for x in "${NEW_SLAVES[@]}"; do p+=("${N_COPYBASE[$h]}/${db}_$x"); done
-    on_node "$h" 300 0 apply_rows "$db" "${p[@]}" || { fail precheck_failed "$h: cannot read the applied positions of $db"; return 1; }
+    on_node "$h" 300 0 apply_rows "$db" "${p[@]}" || { fail precheck_failed "$h: cannot read the applied positions of $db: $(call_why)"; return 1; }
     if [[ $OUT == *UNKNOWN* ]]; then
       fail precheck_failed "$h: cannot read the applied positions of $db: $(printf '%s\n' "$OUT" | grep -m1 '^UNKNOWN' | cut -c9-300)"; return 1
     fi
@@ -1365,7 +1365,8 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     local info=${NODE_INFO[$h]}
     [ "$(kv "$info" HA_NODE_LIST)" = "$NODE_LIST" ] || { fail precheck_failed "$h: ha_node_list is $(kv "$info" HA_NODE_LIST), this server has $NODE_LIST (they must be the same, in the same order)"; return 1; }
     [ "$(kv "$info" HA_REPLICA_LIST)" = "$REPLICA_LIST" ] || { fail precheck_failed "$h: ha_replica_list is $(kv "$info" HA_REPLICA_LIST), this server has $REPLICA_LIST"; return 1; }
-    on_node "$h" 120 0 mode "${D[@]}" || { fail precheck_failed "$h: cannot read the HA mode of ${D[*]}: $(call_why)"; return 1; }
+    # N06.F57, A03.F54: changemode is asked database by database (up to 20 s each), so many databases can run out of time
+    on_node "$h" 120 0 mode "${D[@]}" || { fail precheck_failed "$h: cannot read the HA mode of ${D[*]}: $(call_why)$([ "$TIMED_OUT" = 1 ] && echo " (changemode is asked for each of the ${#D[@]} databases, up to 20 s each)")"; return 1; }
     for db in "${D[@]}"; do
       if [ "$h" = "$MASTER_HOST" ]; then
         mode_is "$OUT" "$db" active || { fail master_not_active "$h: $db is not the active master ($(printf '%s\n' "$OUT" | grep "^$db "))"; return 1; }
@@ -1403,7 +1404,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     if [ "$SRC_STATE" != master ]; then
       local mine theirs
       mine=$(readlink -m "${N_COPYBASE[$L]}")
-      on_node "$h" 30 0 realpath "${N_HOME[$h]}" || { fail precheck_failed "$h: cannot read the real path of ${N_HOME[$h]}"; return 1; }
+      on_node "$h" 30 0 realpath "${N_HOME[$h]}" || { fail precheck_failed "$h: cannot read the real path of ${N_HOME[$h]}: $(call_why)"; return 1; }
       theirs=$(printf '%s\n' "$OUT" | sed -n "s|^REAL ${N_HOME[$h]} ||p" | head -1)
       if [ "$theirs" != "$mine" ]; then
         fail copy_log_path_mismatch "$h: its replication log folder would be ${theirs:-${N_HOME[$h]}} (real path), this server $L (the backup source) has $mine; they must be the same, or the applied position in the backup is lost on the restore"
@@ -1996,7 +1997,11 @@ st_existing_config() {   # <no> <host>
   [ "$FULL_RESTART" = 1 ] && return 0
   on_node "$h" 300 0 reload || { fail command_failed "$h: cubrid heartbeat reload failed: $(one_line "$OUT")"; return 1; }
   # the reload result is read from heartbeat status, not from the exit code alone
+  # N24.24-F33: a status without an answer is not "the node does not show"
   on_node "$h" 60 0 hb_status
+  if [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ] || [[ $OUT == *"HB_STATUS_TIMEOUT"* ]]; then
+    fail command_failed "$h: cannot read the heartbeat status after the reload: $(w=$(call_why); [[ $OUT == *HB_STATUS_TIMEOUT* ]] && w="heartbeat status gave no answer in 30 s there"; printf '%s' "${w:-no output, exit $RC}")"; return 1
+  fi
   local x
   for x in "${NEW_HOST[@]}"; do
     [[ $OUT == *"Node $x "* ]] || { fail command_failed "$h: $x does not show in heartbeat status after the reload"; return 1; }
@@ -3217,7 +3222,7 @@ st_old_records_check() {
     role=$(oldrec_role "$h")
     local p=() e x dir there rowp procs hh rr dd
     for e in "${OLDREC[@]}"; do IFS=$'\x1f' read -r hh rr dd x dir there rowp procs <<< "$e"; [ "$hh" = "$h" ] && p+=("$dir"); done
-    on_node "$h" 60 0 old_copies check "${p[@]}" || { fail old_records_failed "$h: cannot check the log copy folders: $(one_line "$OUT" | cut -c1-200)"; return 1; }
+    on_node "$h" 60 0 old_copies check "${p[@]}" || { fail old_records_failed "$h: cannot check the log copy folders: $(call_why)"; return 1; }
     if printf '%s\n' "$OUT" | grep -q '^PROC '; then
       fail old_records_in_use "$h: replication of the earlier node still runs on its log copy folder: $(one_line "$(printf '%s\n' "$OUT" | grep '^PROC ' | cut -c6-)" | cut -c1-300)"; return 1
     fi
@@ -3260,7 +3265,9 @@ st_old_records_remove() {
       "NONE "*) log "$h: no folder ${ln#NONE }" ;;
     esac
   done <<< "$OUT"
-  if [ "$rm_rc" -ne 0 ]; then fail old_records_failed "$h: the log copy folders were not all removed: $(one_line "$(printf '%s\n' "$OUT" | grep -E '^(RUNNING|FAILED) ')" | cut -c1-300)"; return 1; fi
+  # N09.F20: no answer in time (a large folder): the removal may still go on there
+  if [ "$rm_rc" -ne 0 ] && [ "$TIMED_OUT" = 1 ]; then fail old_records_failed "$h: no answer in 120 s while the log copy folders were removed: the removal may still run there; check ${p[*]} on $h before running again"; return 1; fi
+  if [ "$rm_rc" -ne 0 ]; then fail old_records_failed "$h: the log copy folders were not all removed: $(w=$(one_line "$(printf '%s\n' "$OUT" | grep -E '^(RUNNING|FAILED) ')" | cut -c1-300); printf '%s' "${w:-$(call_why)}")"; return 1; fi
   res="$h:folder::$(printf '%s\n' "$OUT" | grep -c '^REMOVED ');"
   for db in "${D[@]}"; do
     l=$(oldrec_in_list "$h" "$db"); [ -n "$l" ] || continue
