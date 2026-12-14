@@ -67,6 +67,15 @@ node_env_bootstrap() {
   export CUBRID CUBRID_DATABASES
 }
 
+own_server_running() {   # own_server_running <db>: this account's cub_server of that database runs
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *"cub_server $1 "*|*"cub_server $1") return 0 ;; esac
+  done
+  return 1
+}
 own_proc_running() {   # own_proc_running <program>: a process of this account runs it
   local f c
   for f in /proc/[0-9]*; do
@@ -319,7 +328,11 @@ node_info() {
   if own_proc_running cub_manager; then echo "MANAGER=yes"; else echo "MANAGER=no"; fi
   if own_proc_running cub_gateway; then echo "GATEWAY=yes"; else echo "GATEWAY=no"; fi
   echo "SERVICE=$(conf_get "$CUBRID/conf/cubrid.conf" "[service]" service)"
-  echo "SERVERS=$("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
+  # M12: a status that fails is not "no server runs" (cub_master down is: it says so)
+  local ss ssrc
+  ss=$("${EN[@]}" cubrid server status 2>&1 </dev/null); ssrc=$?
+  echo "SERVERS=$(printf '%s\n' "$ss" | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
+  if [ $ssrc -ne 0 ] && [[ $ss != *"is not running"* ]]; then echo "SERVERS_ERROR=exit $ssrc: $(printf '%s\n' "$ss" | grep -v '^@' | tail -1 | cut -c1-200)"; fi
   echo "DBTXT=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
   # name:volume:log of every registered database (S2 refuses paths that overlap another database's)
   echo "DBPATHS=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 ":" $2 ":" $4 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
@@ -574,11 +587,15 @@ node_ha_start() {   # heartbeat start for the whole node (every database of ha_d
   [ $rc -eq 0 ] && [[ $out != *": fail"* ]]
 }
 
-node_ha_stop() {
-  local out
+node_ha_stop() {   # M16: the HA servers and log copies of this node must be gone after it, not only cub_master
+  local out db left=""
   out=$(node_detached cubrid heartbeat stop)
   echo "$out"
-  node_master_down
+  node_master_down || return 1
+  for db in $(ha_dbs); do own_server_running "$db" && left+=" cub_server $db"; done
+  own_proc_running copylogdb && left+=" copylogdb"
+  own_proc_running applylogdb && left+=" applylogdb"
+  [ -z "$left" ] || { echo "still running after the HA stop:$left"; return 1; }
 }
 
 node_master_start() { node_detached cub_master; sleep 2; cub_master_running; }
@@ -844,9 +861,10 @@ node_reload_ensure() {   # reload when heartbeat runs; without heartbeat the fil
   case $out in *"not configured for HA"*) echo "not in HA mode: nothing to reload"; return 0 ;; esac
   node_reload
 }
-repl_procs() {   # repl_procs <node>: copylogdb/applylogdb processes for that node
+repl_procs() {   # repl_procs <node>: copylogdb/applylogdb processes of this account for that node (M18)
   local f a
   for f in /proc/[0-9]*/cmdline; do
+    [ -O "${f%/cmdline}" ] || continue
     a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
     case $a in *copylogdb*"@$1 "*|*copylogdb*"@$1"|*applylogdb*"_$1 "*|*applylogdb*"_$1") echo "$a" ;; esac
   done
@@ -883,6 +901,8 @@ node_busy() {
   for f in /proc/[0-9]*/cmdline; do
     # not this call itself (its shell, the ssh session's shell, the pipeline of this loop)
     case ${f%/cmdline} in "/proc/$$"|"/proc/$PPID"|"/proc/$BASHPID") continue ;; esac
+    # M18: this account's processes only (another account's CUBRID is not this job's command)
+    [ -O "${f%/cmdline}" ] || continue
     a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
     [[ $a == *"${pat[0]}"* ]] || continue
     # the utilities that change something, not someone's status call
@@ -1041,25 +1061,31 @@ node_glock() {
   local op=$1 h=$2 u=$3 t=$4 old=${5:-} f cur fd
   f=$(glock_file)
   mkdir -p "${f%/*}" || return 1
-  exec {fd}>>"$f" || return 1
-  flock -x "$fd"
+  exec {fd}>>"$f" || { echo "GLOCK_ERROR cannot open $f"; return 1; }
+  # M10: every write is checked; a lock that cannot be taken, written or emptied is an error, never GLOCK_OK
+  flock -x -w 30 "$fd" || { exec {fd}>&-; echo "GLOCK_ERROR cannot lock $f within 30 s"; return 1; }
   cur=$(head -1 "$f" 2>/dev/null)
+  local rc=0
   case $op in
     take|check)
       if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        [ "$op" = take ] && printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f"
-        echo GLOCK_OK
+        if [ "$op" = take ] && ! printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo "GLOCK_ERROR cannot write $f"; rc=1
+        else echo GLOCK_OK
+        fi
       else echo "GLOCK_HELD $cur"
       fi ;;
     free)
-      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then : > "$f"; echo GLOCK_FREE; elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
+      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        if : > "$f" 2>/dev/null; then echo GLOCK_FREE; else echo "GLOCK_ERROR cannot empty $f"; rc=1; fi
+      elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
     force)   # a stale lock of <old uuid> (its job ended; the user confirmed): taken over only if it is still that one
       if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$old" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f"; echo GLOCK_OK
+        if printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo GLOCK_OK; else echo "GLOCK_ERROR cannot write $f"; rc=1; fi
       else echo "GLOCK_HELD $cur"
       fi ;;
   esac
   exec {fd}>&-
+  return $rc
   return 0
 }
 # job_state <uuid>: the state of a job of this host's manager, for another job that found its group lock:

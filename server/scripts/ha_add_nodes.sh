@@ -637,6 +637,7 @@ st_precheck() {
   if [ "$ACTION" = run ]; then group_lock take || return 1; else group_lock check || return 1; fi
   on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
   NODE_INFO[$L]=$OUT
+  [ -z "$(kv "$OUT" SERVERS_ERROR)" ] || { fail precheck_failed "cannot read which databases run here (cubrid server status: $(kv "$OUT" SERVERS_ERROR))"; return 1; }
   VERSION=$(kv "$OUT" VERSION)
   [ -n "$VERSION" ] || { fail precheck_failed "cannot read the CUBRID version here"; return 1; }
   local mode db dbtxt="$CUBRID_DATABASES/databases.txt" i x
@@ -1265,6 +1266,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     return 1
   fi
   NODE_INFO[$h]=$OUT
+  [ -z "$(kv "$OUT" SERVERS_ERROR)" ] || { fail precheck_failed "$h: cannot read which databases run there (cubrid server status: $(kv "$OUT" SERVERS_ERROR))"; return 1; }
   [ "$(kv "$OUT" HOSTNAME)" = "$h" ] || { fail precheck_failed "$h: its host name is $(kv "$OUT" HOSTNAME); the HA node name must be the same"; return 1; }
   [ -n "$(kv "$OUT" CUBRID)" ] || { fail cubrid_not_found "$h: CUBRID was not found for this account"; return 1; }
   [ "$(kv "$OUT" VERSION)" = "$VERSION" ] || { fail version_mismatch "$h: CUBRID $(kv "$OUT" VERSION), this server $VERSION"; return 1; }
@@ -1982,7 +1984,7 @@ fr_collect_one() {   # <host>: from NODE_INFO[host]
 fr_refresh() {
   local h=$1 was
   was=$(fr_spec "$h")
-  if on_node "$h" 60 0 info && [ -n "$(kv "$OUT" HOSTNAME)" ]; then
+  if on_node "$h" 60 0 info && [ -n "$(kv "$OUT" HOSTNAME)" ] && [ -z "$(kv "$OUT" SERVERS_ERROR)" ]; then
     NODE_INFO[$h]=$OUT; fr_collect_one "$h"
     [ "$(fr_spec "$h")" = "$was" ] || { log "$h: what runs besides HA changed since the plan: $was -> $(fr_spec "$h")"; JOB[fr_changed]+="${JOB[fr_changed]:+ }$h"; job_write; }
   else
