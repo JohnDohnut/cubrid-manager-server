@@ -2677,12 +2677,17 @@ st_apply_node_restart() {   # <no> <host>: a slave or replica with its cub_maste
 }
 
 st_apply_pending() {   # restart_later: what still needs a restart, per node
-  local h codes
+  # row 303: written whole into a temporary file, then renamed; a write that fails is the step's failure
+  local h codes tmp="$JOB_DIR/restart_pending.tmp"
+  : > "$tmp" 2>/dev/null || { fail state_write_failed "cannot write $tmp (the list of the nodes that still need a restart)"; return 1; }
+  [ -f "$JOB_DIR/restart_pending" ] && { cat "$JOB_DIR/restart_pending" >> "$tmp" 2>/dev/null || { rm -f "$tmp"; fail state_write_failed "cannot write $tmp"; return 1; }; }
   for h in $(existing_order); do
     [ "${AP_LEVEL[$h]}" -ge 2 ] || continue
     codes=apply_node_restart; [ "${AP_LEVEL[$h]}" = 4 ] && codes=apply_full_restart
-    printf '%s\t%s\t%s\n' "$h" "$codes" "changed: ${AP_KEYS[$h]}; applied when the node (or the group) restarts" >> "$JOB_DIR/restart_pending"
+    printf '%s\t%s\t%s\n' "$h" "$codes" "changed: ${AP_KEYS[$h]}; applied when the node (or the group) restarts" >> "$tmp" 2>/dev/null \
+      || { rm -f "$tmp"; fail state_write_failed "cannot write the list of the nodes that still need a restart ($h)"; return 1; }
   done
+  mv -f "$tmp" "$JOB_DIR/restart_pending" 2>/dev/null || { rm -f "$tmp"; fail state_write_failed "cannot write $JOB_DIR/restart_pending"; return 1; }
 }
 
 st_apply_mark() {
@@ -3326,6 +3331,8 @@ write_changes() {   # write_changes <failed step no>
       reload) kk=process pp=heartbeat dd="settings reloaded into the running heartbeat" ;;
       group_start) kk=process pp="HA group" dd="full restart: the nodes were stopped and started from the old master (undo: every node that runs HA stops, replicas first and the old master last, then all start from the old master; a second service interruption when the group runs)" ;;
       repl) kk=process pp="replication from ${a[1]}" dd="started" ;;
+      # row 290: a settings apply's node restart (undo: HA, its databases, broker and gateway start again as before)
+      node_up) kk=process pp="${a[0]%%/*}" dd="node restart: HA, its databases, broker and cub_master were stopped and started again with the changed settings" ;;
       *) kk=other pp="${a[*]}" dd=$kind ;;
     esac
     # S11 records how to bring back cub_master and the other databases ahead of time (they stop at S15)
