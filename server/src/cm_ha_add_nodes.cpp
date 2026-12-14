@@ -705,7 +705,7 @@ namespace
    * reserve the lock for a new job; the script turns it into "running" when it starts.
    * 0: reserved, 1: another job holds it (*holder), -1: the lock file cannot be used (*holder)
    */
-  int lock_reserve (const string &uuid, string *holder, string *prev)
+  int lock_reserve (const string &uuid, string *holder, string *prev, const string &task)
   {
     string path = jobs_root () + "/lock";
     int fd = (mkdir_p (jobs_root ())) ? open (path.c_str (), O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
@@ -721,7 +721,8 @@ namespace
     if (ok)
       {
 	*prev = content;	/* this job's own blocked/interrupted mark comes back if it cannot start */
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + "\n";
+	/* row 42: the task goes on the line too (its job file may not be there yet) */
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + " " + task + "\n";
 	/* written over the old line (no truncation first): a full disk must not leave the lock empty (U15) */
 	ssize_t w = pwrite (fd, line.data (), line.size (), 0);
 	if (w != (ssize_t) line.size ())
@@ -796,7 +797,10 @@ namespace
     bool ours = content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0;
     if (ours)
       {
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + "\n";
+	std::istringstream was (content);
+	string w, u, e, t;
+	was >> w >> u >> e >> t;
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + (t.empty () ? string ("") : " " + t) + "\n";
 	ftruncate (fd, 0);
 	pwrite (fd, line.data (), line.size (), 0);
       }
@@ -3050,15 +3054,15 @@ ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
   if (lock_in_use (ll, "", &why))
     {
       std::istringstream in (ll);
-      string w, u, a;
-      in >> w >> u >> a;
+      string w, u, a, lt;
+      in >> w >> u >> a >> lt;
       std::map<string, string> job = valid_uuid (u) ? key_values (state_of (root + "/" + u, "job"))
 	: std::map<string, string> ();
       char h[256] = "";
       gethostname (h, sizeof (h) - 1);
       info->owner = u;
       info->host = h;
-      info->task = job["task"].empty () ? string ("ha_add_nodes") : job["task"];
+      info->task = w == "starting" ? lt : job["task"].empty () ? string ("ha_add_nodes") : job["task"];
       info->since = w == "starting" ? a : job["started_at"];
       info->local = true;
       info->why = why;
@@ -3174,6 +3178,21 @@ ha_force_unlock (Json::Value &request, Json::Value &response)
       response["error"] = "job_running";
       return fail_resp (response, "the job is still running: " + uuid + " (cancel it and wait for its end first)");
     }
+  /* row 389: a job that holds no HA lock here (a finished one) is not changed: there is nothing to remove */
+  {
+    string lc, gc, w1, u1, w2, u2;
+    read_file (root + "/lock", &lc);
+    read_file (root + "/group_lock", &gc);
+    std::istringstream l1 (lc), l2 (gc);
+    l1 >> w1 >> u1;
+    l2 >> w2 >> u2;
+    if (u1 != uuid && u2 != uuid && job["lock_held"] != "yes")
+      {
+	response["error"] = "not_held";
+	return fail_resp (response, "job " + uuid + " holds no HA lock on this host (status " + job["status"]
+			  + "): there is nothing to remove");
+      }
+  }
   /* M17: a rollback or cleanup of this job that is starting (its reservation line, under a minute old) */
   {
     string lc, w, lu, la;
@@ -3349,6 +3368,25 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     {
       return give_up ("invalid action (plan, run, rollback or cleanup)");
     }
+  /* rows 25, 29, 39: a yes/no key with any other value is refused, not taken as "no" (or as its default) */
+  {
+    const char *yes_no[] = { "confirm_node_restart", "confirm_master_restart", "confirm_other_db_restart",
+      "confirm_new_node_db_restart", "confirm_full_restart", "restart_later", "confirm_old_records_removal",
+      "clear_stale_locks", "take_over_lost_owner", "rollback_convert", "start_ha", "overwrite_changed",
+      "confirm_abandon_unchecked"
+    };
+    for (const char *k : yes_no)
+      {
+	if (request.isMember (k))
+	  {
+	    string v = request[k].isString () ? request[k].asString () : string ("?");
+	    if (v != "yes" && v != "no")
+	      {
+		return give_up (string ("invalid ") + k + " (yes or no)");
+	      }
+	  }
+      }
+  }
   if (!valid_path (cubrid_dir ()))
     {
       return give_up ("CUBRID is not set for the manager, or its path has characters this feature does not support");
@@ -3550,7 +3588,8 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       /* on failure or cancel, undo what the job changed (not after master_start_stalled, nor on top of a command that
          may still run: the plan's auto_rollback says so) */
       /* the HA group lock of ended jobs left on nodes (the plan lists stale_locks): taken over when confirmed */
-      if (req_str (request, "clear_stale_locks") == "yes")
+      /* row 33: a plan takes nothing over, so it is not given there */
+      if (action == "run" && req_str (request, "clear_stale_locks") == "yes")
 	{
 	  args.push_back ("--clear-stale-locks");
 	}
@@ -3801,14 +3840,15 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     response["failure"] = f;
     return give_up_code ("job_dir_unwritable", what + (os_error != 0 ? string (": ") + strerror (os_error) : string ("")));
   };
-  int lr = lock_reserve (uuid, &why, &lock_prev);
+  int lr = lock_reserve (uuid, &why, &lock_prev, apply ? string ("ha_apply_config") : string ("ha_add_nodes"));
   if (lr > 0)
     {
       /* the job that holds this host's lock, so the screen can open it again (and roll it back) */
       string lc, w, lu;
       read_file (jobs_root () + "/lock", &lc);
       std::istringstream ls (lc);
-      ls >> w >> lu;
+      string le, lt;
+      ls >> w >> lu >> le >> lt;
       if (valid_uuid (lu))
 	{
 	  std::map<string, string> hj = key_values (state_of (jobs_root () + "/" + lu, "job"));
@@ -3822,7 +3862,9 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  Json::Value o;
 	  o["host"] = hn;
 	  o["uuid"] = lu;
-	  o["task"] = hj["task"].empty () ? string ("ha_add_nodes") : hj["task"];
+	  /* row 42: a job that is starting has no job file yet: its task is on the lock line (empty when unknown) */
+	  o["task"] = w == "starting" ? (lt == "ha_add_nodes" || lt == "ha_apply_config" ? lt : string ("")) : hj["task"].empty () ?
+		      string ("ha_add_nodes") : hj["task"];
 	  o["status"] = w == "starting" ? string ("starting") : hst;
 	  response["lock_owner"] = o;
 	}
@@ -3833,6 +3875,27 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
   if (lr < 0)
     {
       return give_up_job_dir (why, 0);	/* the lock file of the job folder: why already says which and how */
+    }
+  if (action == "rollback")
+    {
+      /* row 325: the request is noted in the job file first; a script that ends before it writes anything leaves
+	 the job as it was, and status says so (rollback_died_before_start) */
+      string jt, out, line;
+      read_file (dir + "/job", &jt);
+      std::istringstream jin (jt);
+      while (std::getline (jin, line))
+	{
+	  if (!line.empty () && line.compare (0, 22, "rollback_requested_at=") != 0)
+	    {
+	      out += line + "\n";
+	    }
+	}
+      out += "rollback_requested_at=" + std::to_string ((long) time (NULL)) + "\n";
+      if (!write_file (dir + "/job.tmp.request", out, 0600) || rename ((dir + "/job.tmp.request").c_str (), (dir + "/job").c_str ()) != 0)
+	{
+	  LOG_WARN ("ha_add_nodes: cannot note the rollback request in %s/job: %s", dir.c_str (), strerror (errno));
+	  unlink ((dir + "/job.tmp.request").c_str ());
+	}
     }
   if (action == "plan" || action == "run")
     {
@@ -4430,6 +4493,23 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   response["nodes_not_seen"] = job["nodes_not_seen"];
   response["port_blocked"] = job["port_blocked"];
   response["listener_left"] = job["listener_left"];
+  /* row 325: a rollback was asked for over a minute ago, and its script never got to write (the job file is the one
+     from before and no live script of it holds this host's lock) */
+  if (job["rollback_not_started"].empty () && !job["rollback_requested_at"].empty () && job["action"] != "rollback"
+      && time (NULL) - atol (job["rollback_requested_at"].c_str ()) > 60)
+    {
+      string lc, w, u, p, ps;
+      read_file (jobs_root () + "/lock", &lc);
+      std::istringstream ls (lc);
+      ls >> w >> u >> p >> ps;
+      bool alive = u == uuid && w == "running" && !ps.empty () && proc_start ((pid_t) atoi (p.c_str ())) == ps;
+      if (!alive)
+	{
+	  job["rollback_not_started"] = "rollback_died_before_start";
+	  job["rollback_not_started_message"] = "the rollback asked for at " + job["rollback_requested_at"]
+						+ " ended before it wrote anything; the job is as it was: roll it back again";
+	}
+    }
   /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {

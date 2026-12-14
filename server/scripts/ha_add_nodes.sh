@@ -4071,6 +4071,7 @@ rb_not_started() {
   JOB=()
   while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_rollback"
   JOB[changed_files]=$cf JOB[changed_kept]=""
+  unset 'JOB[rollback_requested_at]'   # row 325: this rollback did write
   # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
   [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
   JOB[rollback_not_started]=$code JOB[rollback_not_started_message]=$msg
