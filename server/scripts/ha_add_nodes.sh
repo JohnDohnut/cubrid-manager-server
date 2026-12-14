@@ -1963,16 +1963,31 @@ fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master w
   fr_collect
 }
 fr_collect() {   # what runs besides HA on each existing node (started again after the HA start)
-  local x hadb h
-  for h in $(existing_order); do
-    hadb=" $(kv "${NODE_INFO[$h]:-}" HA_DB_LIST | tr , ' ') ${D[*]} "
-    FR_OTHERS[$h]=""
-    for x in $(kv "${NODE_INFO[$h]:-}" SERVERS); do [[ $hadb == *" $x "* ]] || FR_OTHERS[$h]+="$x "; done
-    FR_BROKER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" BROKER)" = yes ] && FR_BROKER[$h]=1
-    FR_MANAGER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" MANAGER)" = yes ] && FR_MANAGER[$h]=1
-    FR_GATEWAY[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" GATEWAY)" = yes ] && FR_GATEWAY[$h]=1
-  done
+  local h
+  for h in $(existing_order); do fr_collect_one "$h"; done
   return 0
+}
+fr_collect_one() {   # <host>: from NODE_INFO[host]
+  local x hadb h=$1
+  hadb=" $(kv "${NODE_INFO[$h]:-}" HA_DB_LIST | tr , ' ') ${D[*]} "
+  FR_OTHERS[$h]=""
+  for x in $(kv "${NODE_INFO[$h]:-}" SERVERS); do [[ $hadb == *" $x "* ]] || FR_OTHERS[$h]+="$x "; done
+  FR_BROKER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" BROKER)" = yes ] && FR_BROKER[$h]=1
+  FR_MANAGER[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" MANAGER)" = yes ] && FR_MANAGER[$h]=1
+  FR_GATEWAY[$h]=0; [ "$(kv "${NODE_INFO[$h]:-}" GATEWAY)" = yes ] && FR_GATEWAY[$h]=1
+}
+# fr_refresh <host> (M03): right before its stop, what runs besides HA there is read again, so a broker, gateway or
+# other database started since the plan is stopped and started again too (FR_* follow; a read that fails keeps the
+# plan's list, logged)
+fr_refresh() {
+  local h=$1 was
+  was=$(fr_spec "$h")
+  if on_node "$h" 60 0 info && [ -n "$(kv "$OUT" HOSTNAME)" ]; then
+    NODE_INFO[$h]=$OUT; fr_collect_one "$h"
+    [ "$(fr_spec "$h")" = "$was" ] || { log "$h: what runs besides HA changed since the plan: $was -> $(fr_spec "$h")"; JOB[fr_changed]+="${JOB[fr_changed]:+ }$h"; job_write; }
+  else
+    log "$h: what runs besides HA could not be read again before its stop (the plan's list is used): $(call_why)"
+  fi
 }
 fr_stop_order() { local a=($(existing_order)) i; for (( i=${#a[@]}-1; i>=0; i-- )); do printf '%s ' "${a[$i]}"; done; }
 fr_spec() { local o=${FR_OTHERS[$1]% }; printf '%s/%s/%s/%s/%s' "$1" "${FR_BROKER[$1]}" "${FR_MANAGER[$1]}" "${FR_GATEWAY[$1]}" "${o// /,}"; }
@@ -2121,6 +2136,7 @@ st_full_stop() {   # <no> <host>
     JOB[full_down_at]=$(epoch); job_write
     log "full restart: service interruption starts (stop order: $(fr_stop_order | sed "s/ $//"))"
   fi
+  fr_refresh "$h"
   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
 }
 
@@ -2615,6 +2631,7 @@ node_up() {
 
 st_apply_node_restart() {   # <no> <host>: a slave or replica with its cub_master (the same stop as the full restart)
   local no=$1 h=$2
+  fr_refresh "$h"
   undo_add "$no" "$h" node_up "$(fr_spec "$h")"
   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
   on_node "$h" 600 0 ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
