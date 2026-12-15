@@ -3699,7 +3699,8 @@ rollback_all() {
     fi
     if [ -n "${dead[$h]:-}" ]; then
       unrestored+="$h $kind ${args//$'\t'/ };"
-      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$h: not tried (${dead[$h]})"; fi
+      # not tried (on hold): the next rollback tries it; rollback_failed is kept for an undo that was tried and failed
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried (${dead[$h]})"; fi
       continue
     fi
     # the undo in hand, for a rollback that is killed (the job file says what it was undoing)
@@ -3718,7 +3719,7 @@ rollback_all() {
         RB_NOTE="undoing stopped on $h: $BUSY_NOTE"
         RB_BLOCK_NODE=$h RB_BLOCK_CMD=$BUSY_CMD RB_BLOCK_REASON=$BUSY_REASON
         unrestored+="$h $kind ${args//$'\t'/ };"
-        if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$h: not tried ($BUSY_NOTE)"; fi
+        if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried ($BUSY_NOTE)"; fi
         continue
       fi
     fi
@@ -3728,7 +3729,7 @@ rollback_all() {
     if undo_one "$h" "$kind" "${a[@]}"; then
       FAIL_CODE=$fc FAIL_MSG=$fm
       printf 'D\t%s\n' "$n" >> "$UNDO"
-      if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ]; then step_set $((step - 1)) rolled_back; fi
+      if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ] && [ "${S_STATE[$((step - 1))]}" != rollback_not_tried ]; then step_set $((step - 1)) rolled_back; fi
     else
       ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
       [ -n "$ud" ] || ud=$(out_cause "$OUT")
@@ -4386,7 +4387,7 @@ if [ "$ACTION" = rollback ]; then
       # the step the job was in when it stopped
       [ "${f[5]}" = running ] && { S_STATE[${#S_STATE[@]}-1]=failed; S_DETAIL[${#S_DETAIL[@]}-1]="interrupted"; }
       # an earlier rollback's marks are set again by this one
-      [ "${f[5]}" = rollback_failed ] && { S_STATE[${#S_STATE[@]}-1]=done; S_DETAIL[${#S_DETAIL[@]}-1]=""; }
+      [ "${f[5]}" = rollback_failed ] || [ "${f[5]}" = rollback_not_tried ] && { S_STATE[${#S_STATE[@]}-1]=done; S_DETAIL[${#S_DETAIL[@]}-1]=""; }
     done < "$JOB_DIR/steps"
   fi
   for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do NODE_LOCAL[$h]=0; done
