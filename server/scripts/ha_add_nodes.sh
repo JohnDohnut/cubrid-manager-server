@@ -3683,6 +3683,33 @@ rollback_all() {
   # M15: the C line could not be written: the job file says where the promotion ended too
   [ "$CONVERT_LAST" -gt 0 ] || { [[ ${JOB[convert_last]:-} =~ ^[0-9]+$ ]] && CONVERT_LAST=${JOB[convert_last]}; }
   mapfile -t lines < <(grep '^U' "$UNDO")
+  # The rollback puts each file back once, with the copy taken before the job's first change to it (later changes of
+  # the same file are covered by it), and runs the other undo actions in fixed phases, not one line after another
+  # backwards: STOP what the job started (HA, replication, databases), FILES back, CLEAN what it made or moved on disk,
+  # START again (the HA group from the old master, a reload, the databases that ran before). Within a phase the lines
+  # keep the backwards order they were recorded in (a folder before its parent, the restored database before the old
+  # one moves back). The loop below runs "lines" from the end, so the phase order is built and then reversed.
+  local -A SUP=() SUPSTEP=() firstf=()
+  local ord=() ph j f0 key fn fstep fh fkind fargs
+  rb_phase() { case $1 in ha_stop|server_stop|repl|master_down) echo STOP ;; undo_file) echo FILES ;; remove|rmdir_empty|move_back|clear) echo CLEAN ;; *) echo START ;; esac; }
+  for (( j=0; j<${#lines[@]}; j++ )); do
+    IFS=$'\t' read -r _ fn fstep fh fkind fargs <<< "${lines[$j]}"
+    [ "$fkind" = undo_file ] || continue
+    # only among the lines this rollback runs: not done before, and not the promotion's when it stays
+    grep -qx "D"$'\t'"$fn" "$UNDO" && continue
+    [ "$CONVERT_LAST" -gt 0 ] && [ "$fstep" -le "$CONVERT_LAST" ] && [ "$ROLLBACK_CONVERT" = 0 ] && continue
+    key="$fh|${fargs%%$'\t'*}"
+    if [ -z "${firstf[$key]:-}" ]; then firstf[$key]=$fn; else SUP[${firstf[$key]}]+=" $fn"; SUPSTEP[$fn]=$fstep; fi
+  done
+  for ph in STOP FILES CLEAN START; do
+    for (( j=${#lines[@]}-1; j>=0; j-- )); do
+      IFS=$'\t' read -r _ fn fstep fh fkind fargs <<< "${lines[$j]}"
+      [ "$(rb_phase "$fkind")" = "$ph" ] || continue
+      [ -n "${SUPSTEP[$fn]:-}" ] && continue
+      ord+=("${lines[$j]}")
+    done
+  done
+  lines=(); for (( j=${#ord[@]}-1; j>=0; j-- )); do lines+=("${ord[$j]}"); done
   local i
   for (( i=${#lines[@]}-1; i>=0; i-- )); do
     IFS=$'\t' read -r _ n step h kind args <<< "${lines[$i]}"
@@ -3729,6 +3756,12 @@ rollback_all() {
     if undo_one "$h" "$kind" "${a[@]}"; then
       FAIL_CODE=$fc FAIL_MSG=$fm
       printf 'D\t%s\n' "$n" >> "$UNDO"
+      # the later changes of that file are covered by this copy from before the job
+      local sx
+      for sx in ${SUP[$n]:-}; do
+        printf 'D\t%s\n' "$sx" >> "$UNDO"
+        if [ ${#S_ID[@]} -ge "${SUPSTEP[$sx]}" ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_failed ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_not_tried ]; then step_set $((SUPSTEP[$sx] - 1)) rolled_back; fi
+      done
       if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ] && [ "${S_STATE[$((step - 1))]}" != rollback_not_tried ]; then step_set $((step - 1)) rolled_back; fi
     else
       ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
