@@ -2888,7 +2888,7 @@ lsa_ge() {
 #   Required and Final LSA and that log end, and the copy has reached it, there is nothing to apply.
 # - It passes only after the pids stayed the same for REPL_STABLE_SEC.
 # The values go to repl_checks (status replication_checks; basis applied_lsa or no_replication_records).
-REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20 RB_BLOCK_NODE="" RB_BLOCK_CMD="" REPL_INFO=""
+REPL_LINES=() REPL_STABLE_SEC=10 REPL_SCAN_MAX=20 RB_BLOCK_NODE="" RB_BLOCK_CMD="" RB_BLOCK_REASON="" REPL_INFO=""
 RB_FAILS="" RB_FAIL_NODE="" RB_FAIL_CMD="" RB_FAIL_OUT="" RB_HA_NODES=""
 # repl_put <host> <db> <verified yes|no> <message> [<basis>], from REPL_INFO (the last repl_info output: the scan of the
 # copied log and the pid check run other commands in between)
@@ -3567,10 +3567,13 @@ undo_one() {   # undo_one <host> <kind> [args...] ; 0 when it is back
   esac
 }
 
-# node_quiet <host>: none of the commands that ran on that node when its connection broke still runs (sets BUSY_NOTE)
+# node_quiet <host>: none of the commands that ran on that node when its connection broke still runs (sets BUSY_NOTE,
+# BUSY_REASON and BUSY_CMD). Why it could not tell (BUSY_REASON): connection_gone (the job's shared connection to the
+# node is gone and the check was not sent: the job cannot log in again, the passwords are not kept), no_answer (sent,
+# no answer in time), still_running (the node answered: the command still runs there)
 node_quiet() {
   local h=$1 e eh act rest list=() av=()
-  BUSY_NOTE=""
+  BUSY_NOTE="" BUSY_REASON="" BUSY_CMD=""
   IFS=';' read -ra list <<< "${JOB[lost_actions]:-}"
   for e in "${list[@]}"; do
     read -r eh act rest <<< "$e"
@@ -3578,8 +3581,11 @@ node_quiet() {
     read -ra av <<< "$rest"
     on_node "$h" 60 0 busy "$act" "${av[@]}"
     if [ "$RC" -ne 0 ]; then
-      if [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ]; then BUSY_NOTE="no answer"
-      else BUSY_NOTE="$act still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)"
+      BUSY_CMD="$act ${av[*]}"
+      if [ "$LAST_NOT_SENT" = 1 ] && [ "$CONN_LOST" = 1 ]; then BUSY_NOTE="the connection to $h is gone" BUSY_REASON=connection_gone
+      elif [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ]; then BUSY_NOTE="no answer" BUSY_REASON=no_answer
+      else BUSY_NOTE="$act still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)" BUSY_REASON=still_running
+        BUSY_CMD=${BUSY_NOTE#* still runs there: }
       fi
       return 1
     fi
@@ -3640,7 +3646,7 @@ rollback_all() {
       else
         blocked=1; dead[$h]="$BUSY_NOTE"
         RB_NOTE="undoing stopped on $h: $BUSY_NOTE"
-        RB_BLOCK_NODE=$h RB_BLOCK_CMD=${BUSY_NOTE#* still runs there: }
+        RB_BLOCK_NODE=$h RB_BLOCK_CMD=$BUSY_CMD RB_BLOCK_REASON=$BUSY_REASON
         unrestored+="$h $kind ${args//$'\t'/ };"
         if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$h: not tried ($BUSY_NOTE)"; fi
         continue
@@ -3671,7 +3677,7 @@ rollback_all() {
       if [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
         blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
         RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
-        RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}"
+        RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}" RB_BLOCK_REASON=no_answer
       elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
       else
         # the undo forms are idempotent: a stop that fails means something still runs there, and the node's later
@@ -3703,6 +3709,7 @@ AR_STALLED_WHY="master_start_stalled: the old master did not become active after
 AR_STATE_WHY="state_write_failed: the job's folder on this server cannot be written (its disk is full or read-only), and the undo log is kept there too; nothing is undone until there is room again"
 AR_CHANGED_WHY="changed_after_job: a file the job changed was changed again after it; putting back the copy from before the job would lose that change, so the user decides (rollback with overwrite_changed=yes)"
 AR_BLOCKED_WHY="no_response or a lost connection under a command that may still run on a node: nothing is undone on top of it (rollback_blocked) until the command has ended there"
+AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): if that node has changes to undo, the other nodes are undone and that node waits for a rollback with the passwords (rollback_blocked, the lock stays)"
 # auto_rollback_json: the plan's view of the automatic rollback (run with auto_rollback=yes)
 auto_rollback_json() {
   local grp=false why
@@ -3711,8 +3718,8 @@ auto_rollback_json() {
   elif [ "$MODE" = apply ]; then why="undoing starts HA again only on a node where it does not run; the settings files are not changed by this task"
   else why="undoing stops the new nodes and puts the existing nodes' settings back with a reload; the running nodes keep running"
   fi
-  printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s},{"code":"state_write_failed","why":%s},{"code":"changed_after_job","why":%s}]}' \
-    "$([ "$AUTO_ROLLBACK" = 1 ] && echo true || echo false)" "$grp" "$(json_str "$why")" "$(json_str "$AR_STALLED_WHY")" "$(json_str "$AR_BLOCKED_WHY")" "$(json_str "$AR_STATE_WHY")" "$(json_str "$AR_CHANGED_WHY")"
+  printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s},{"code":"connection_gone","why":%s},{"code":"state_write_failed","why":%s},{"code":"changed_after_job","why":%s}]}' \
+    "$([ "$AUTO_ROLLBACK" = 1 ] && echo true || echo false)" "$grp" "$(json_str "$why")" "$(json_str "$AR_STALLED_WHY")" "$(json_str "$AR_BLOCKED_WHY")" "$(json_str "$AR_GONE_WHY")" "$(json_str "$AR_STATE_WHY")" "$(json_str "$AR_CHANGED_WHY")"
 }
 # old_records_json: [{node, role, db, host, folder, folder_exists, copied_log_path, row}] of the plan: what an earlier
 # node of a name being added left on each node (host: that name; row: an applied position to delete, its path)
@@ -4226,8 +4233,12 @@ finish() {   # finish <status>
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
     local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-${LAST_ACTION#* } ${LAST_ARGS}}
-    JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200)
-    JOB[error_action]="A command may still run on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then"
+    JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200) JOB[blocked_reason]=${RB_BLOCK_REASON:-no_answer}
+    case ${JOB[blocked_reason]} in
+      connection_gone) JOB[error_action]="The connection to $bn is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
+      still_running) JOB[error_action]="A command still runs on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
+      *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
+    esac
   fi
   # a rollback without abandoned nodes: what was left there, and what to do before such a machine starts again
   if [ ${#ABANDON[@]} -gt 0 ]; then
@@ -4666,6 +4677,7 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
   # and calls rollback (the lock stays until then)
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
+  RB_BLOCK_REASON=${RB_BLOCK_REASON:-no_answer}
   finish rollback_blocked
 fi
 fill_fail "$failed_at"
@@ -4702,7 +4714,11 @@ if [ $rb = 0 ]; then
 fi
 JOB[undone]=partly
 [ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
-if [ $rb = 2 ]; then JOB[auto_rollback_result]=rollback_blocked; finish rollback_blocked; fi
+if [ $rb = 2 ]; then
+  JOB[auto_rollback_result]=rollback_blocked
+  if [ "$RB_BLOCK_REASON" = connection_gone ]; then JOB[auto_rollback_note]=$AR_GONE_WHY; else JOB[auto_rollback_note]=$AR_BLOCKED_WHY; fi
+  finish rollback_blocked
+fi
 JOB[auto_rollback_result]=rollback_failed
 [ "$MODE" = apply ] && [ -n "$RB_FAILS" ] && JOB[error_action]="Undoing failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now: the cause may be the changed settings. $(ap_copies_note). Then roll this job back again"
 JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
