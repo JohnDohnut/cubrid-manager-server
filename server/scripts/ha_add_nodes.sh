@@ -44,6 +44,7 @@
 #     --confirm-full-restart          adding to a running HA group whose nodes take new host names: every node stops
 #                                     (heartbeat stop, databases, broker, gateway, cub_master; the manager keeps running) and starts again from the old master
 #     --restart-later                 instead: no full restart; the nodes reload and report what needs a restart
+#                                     (refused when an existing node gets new host names: restart_needed_for_names)
 #     --master-active-idle-sec <n>    full restart: the old master counts as stuck when it is not active and nothing
 #                                     in its heartbeat status changed for <n> seconds (default 60)
 #     --repl-verify-sec <n>           each new node has to apply the master's log up to where it was when the check
@@ -1498,6 +1499,7 @@ action_for() {
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
     master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
     confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
+    restart_needed_for_names) echo "Run again with HA started and without restart_later, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
     confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
@@ -2047,21 +2049,36 @@ st_existing_repl_start() {   # <no> <host>
 # waiting, then the old master has to become active, then the other existing nodes. The old
 # master is never replaced: when it does not become active the job stops there and starts nothing more (another
 # node started first would become the master, and its applylogdb lock file would keep the old master's log).
-FULL_RESTART=0 FR_NEED=0
+FULL_RESTART=0 FR_NEED=0 FR_REFUSE=""
 FR_REASONS=()
 declare -A FR_OTHERS=() FR_BROKER=() FR_MANAGER=() FR_GATEWAY=()
 fr_existing() { [[ " $(existing_order) " == *" $1 "* ]]; }
+# The names are read once by each process (cub_master, and the server too: cubrid_hosts.conf is loaded once per
+# process), and a server of CBRD-28136 or later lets a log replicator in only from a host it finds in its HA lists by
+# those names. So new names on an existing node always mean the full restart, confirmed in the plan, before the first
+# log copy: never "restart later" and never without starting HA (FR_REFUSE: the plan refuses those). A single server
+# becoming the master restarts with the names anyway (convert_config writes them before convert_restart)
 fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master would keep the old names
   local e h
-  FR_NEED=0 FR_REASONS=()
-  [ "$START_HA" = 1 ] && [ "$LOCAL_STATE" != single ] || return 0
+  FR_NEED=0 FR_REASONS=() FR_REFUSE=""
+  [ "$LOCAL_STATE" != single ] || return 0
   for e in "${RP_PLAN[@]}"; do
     h=${e%%$'\t'*}
     fr_existing "$h" || continue
     [[ ${e#*$'\t'} == *hosts_added* || ${e#*$'\t'} == *use_user_hosts_changed* ]] || continue
     FR_NEED=1; FR_REASONS+=("$e")
   done
-  [ "$FR_NEED" = 1 ] && [ "$RESTART_LATER" = 0 ] && FULL_RESTART=1
+  if [ "$FR_NEED" = 1 ]; then
+    local hs="" x
+    for x in "${FR_REASONS[@]}"; do hs+="${hs:+, }${x%%$'\t'*}"; done
+    if [ "$START_HA" != 1 ]; then
+      FR_REFUSE="the existing nodes $hs get new host names: they read them only when they start again, and the new node's first log copy needs the master to know its name; this is done with the full restart of the HA group, which needs HA started"
+    elif [ "$RESTART_LATER" = 1 ]; then
+      FR_REFUSE="the existing nodes $hs get new host names: they read them only when they start again, and the new node's first log copy needs the master to know its name; restarting later is not possible here"
+    else
+      FULL_RESTART=1
+    fi
+  fi
   fr_collect
 }
 fr_collect() {   # what runs besides HA on each existing node (started again after the HA start)
@@ -2274,6 +2291,26 @@ st_full_start_master() {   # <no>
   done
   fr_recheck_down "$MASTER_HOST" "${specs[@]}" || return 1
   on_node "$MASTER_HOST" 60 0 ha_start_bg "$TAG.$1" || { fail command_failed "$MASTER_HOST: cubrid heartbeat start could not be started: $(one_line "$OUT")"; return 1; }
+}
+
+# full_master_server <no>: the old master's servers run again (to-be-active is enough: they take connections), so
+# the new nodes' first log copy finds a server that has read the new names
+st_full_master_server() {   # <no>
+  local db end=$(( $(epoch) + 300 )) missing
+  while :; do
+    missing=""
+    if on_node "$MASTER_HOST" 60 0 server_pids "${D[@]}"; then
+      for db in "${D[@]}"; do
+        printf '%s\n' "$OUT" | awk -v d="$db" '$1 == d && $2 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' || missing+=" $db"
+      done
+      [ -z "$missing" ] && { log "full restart: the servers of ${D[*]} run on $MASTER_HOST"; return 0; }
+    else
+      missing=" (no answer: $(call_why))"
+    fi
+    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+    [ "$(epoch)" -lt "$end" ] || { fail command_failed "$MASTER_HOST: the servers did not start in 300 s after heartbeat start:$missing"; return 1; }
+    sleep 3
+  done
 }
 
 st_full_wait_master() {
@@ -3127,7 +3164,10 @@ build_steps() {
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S13 restore "Restore" "$h" "$db"; done; done
   # before the first log copy: the master has to list the new nodes (CBRD-28136), see st_existing_config
   for h in $(existing_order); do step_add S17 existing_config "Add the new nodes to the HA settings (files)" "$h" ""; done
-  for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S14 first_copylog "First copy of the replication log" "$h" "$db"; done; done
+  # with the full restart the first log copy comes from the restarted master (it has read the new names), see S18
+  if [ "$FULL_RESTART" = 0 ]; then
+    for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S14 first_copylog "First copy of the replication log" "$h" "$db"; done; done
+  fi
   if [ "$START_HA" = 1 ] && [ "$FULL_RESTART" = 0 ]; then
     for h in "${NEW_SLAVES[@]}"; do step_add S15 new_ha_start "Start HA on the new slave" "$h" ""; done
     for h in "${NEW_REPLICAS[@]}"; do step_add S15 new_ha_start "Start HA on the new replica" "$h" ""; done
@@ -3141,6 +3181,8 @@ build_steps() {
   if [ "$FULL_RESTART" = 1 ]; then
     for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, then the CUBRID service" "$h" ""; done
     step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
+    step_add S18 full_master_server "Full restart: wait until the old master's databases run (with the new names)" "$MASTER_HOST" ""
+    for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S18 first_copylog "First copy of the replication log (from the restarted master)" "$h" "$db"; done; done
     for h in "${NEW_HOST[@]}"; do step_add S18 full_start_new "Full restart: start HA on the new node (without waiting for the master)" "$h" ""; done
     step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
     for h in $(existing_order); do
@@ -3333,6 +3375,7 @@ run_step() {   # run_step <index>
     peer_repl_start) st_peer_repl_start "$no" "$h" ;;
     existing_config) st_existing_config "$no" "$h" ;;
     existing_reload) st_existing_reload "$no" "$h" ;;
+    full_master_server) st_full_master_server "$no" ;;
     existing_repl_start) st_existing_repl_start "$no" "$h" ;;
     full_stop) st_full_stop "$no" "$h" ;;
     full_start_master) st_full_start_master "$no" ;;
@@ -3926,7 +3969,7 @@ write_plan() {
       printf '{"host":%s,"reasons":%s}' "$(json_str "${hv%%$'\t'*}")" "$(json_arr ${hn//,/ })"
     done
     printf ']'
-    # full restart: needed when an existing node's cub_master would keep the old names; chosen unless --restart-later
+    # full restart: needed when an existing node's cub_master would keep the old names (no --restart-later then)
     printf ',"full_restart":{"needed":%s,"chosen":%s,"reasons":[' "$([ "$FR_NEED" = 1 ] && echo true || echo false)" \
       "$([ "$FULL_RESTART" = 1 ] && echo true || echo false)"
     first3=1
@@ -4551,6 +4594,9 @@ fi
 if [ -n "$NAME_FAIL_CODE" ]; then
   # the plan holds the name table, so the screen shows what is missing
   JOB[error]=$NAME_FAIL_CODE; JOB[message]=$NAME_FAIL_MSG; JOB[error_action]=$(action_for "$NAME_FAIL_CODE"); finish fail
+fi
+if [ -n "$FR_REFUSE" ]; then
+  JOB[error]=restart_needed_for_names; JOB[message]=$FR_REFUSE; JOB[error_action]=$(action_for restart_needed_for_names); finish fail
 fi
 if [ "$ACTION" = plan ]; then finish success; fi
 
