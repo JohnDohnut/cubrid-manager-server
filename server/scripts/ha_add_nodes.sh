@@ -1202,6 +1202,8 @@ stale_copies() {
     if [[ $OUT == *UNKNOWN* ]]; then
       fail precheck_failed "$h: cannot read the applied positions of $db: $(printf '%s\n' "$OUT" | grep -m1 '^UNKNOWN' | cut -c9-300)"; return 1
     fi
+    # NOHA: HA is not on for that database there (a single server that becomes the master): no applied positions
+    printf '%s\n' "$OUT" | grep -q '^NOHA ' && log "$h: $db is not in HA there: no applied positions to check"
     # "ROW <folder> <path the row keeps>": the SQL names the row's own path (the real one when a link was resolved)
     while read -r _ x rowp; do d_row[$x]=${rowp:-$x}; done < <(printf '%s\n' "$OUT" | awk '$1 == "ROW"')
     for x in "${NEW_SLAVES[@]}"; do
