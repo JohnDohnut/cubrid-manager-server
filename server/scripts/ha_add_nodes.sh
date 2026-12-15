@@ -371,6 +371,16 @@ run_bg() {   # run_bg <limit seconds> <interruptible 0|1> <command...> ; sets OU
 }
 
 ssh_node() { ssh -F "$SSH_CONFIG" -T "$@"; }
+# ssh60 <host> <remote command>: timeout 60 ssh with the output through a file, printed after it ends. A command that
+# goes through the shared connection (ControlMaster) hands it its stdout: a $(...) on ssh itself waits until the shared
+# connection dies (about 3 minutes on a node that went silent), not the 60 s (AUDITOR 8-1). stdin is the caller's
+ssh60() {
+  local f rc
+  f=$(mktemp) || { echo "cannot make a temporary file"; return 125; }
+  timeout 60 ssh -F "$SSH_CONFIG" -T "$1" "$2" > "$f" 2>&1; rc=$?
+  cat "$f"; rm -f "$f"
+  return $rc
+}
 ssh_alive() { timeout 10 ssh -F "$SSH_CONFIG" -O check "$1" </dev/null >/dev/null 2>&1; }
 
 # the node's $CUBRID, read through its login shell (bash: .bash_profile, csh/tcsh: .cshrc); the command line stays
@@ -378,7 +388,7 @@ ssh_alive() { timeout 10 ssh -F "$SSH_CONFIG" -O check "$1" </dev/null >/dev/nul
 discover_cubrid() {   # discover_cubrid <host> : sets N_CUBRID[host]; OUT has the reason when it fails (DISC_RC: 124 no answer, 255 ssh)
   local out
   DISC_RC=0
-  out=$(timeout 60 ssh -F "$SSH_CONFIG" -T "$1" 'sh -s' 2>&1 <<'READ'
+  out=$(ssh60 "$1" 'sh -s' <<'READ'
 s=$(getent passwd "$(id -un)" | cut -d: -f7)
 case $s in
   */csh|*/tcsh) v=$("$s" -c 'echo "$CUBRID"' </dev/null 2>/dev/null) ;;
@@ -1246,7 +1256,7 @@ stale_report() {
 node_login_check() {
   local h=$1 out rc
   ssh_alive "$h" || { fail connection_lost "$h: no connection (the manager's login to it is gone)"; return 1; }
-  out=$(timeout 60 ssh -F "$SSH_CONFIG" -T "$h" true 2>&1 </dev/null); rc=$?
+  out=$(ssh60 "$h" true </dev/null); rc=$?
   if [ $rc -ne 0 ]; then
     case $out in
       # the node's nologin wording may be translated: its exit status 1 for "true" says the same
@@ -1271,7 +1281,7 @@ node_login_check() {
   # the node script is checked before it runs (its own report could be made up): hash, version line and the
   # owner and mode of the file, of every folder above it (real path) and of the folder that holds a link to it
   local v f="${N_CUBRID[$h]}/share/cms/ha_node.sh"
-  v=$(timeout 60 ssh -F "$SSH_CONFIG" -T "$h" 'sh -s' 2>&1 <<READ
+  v=$(ssh60 "$h" 'sh -s' <<READ
 f='$f'
 [ -f "\$f" ] || { echo "@@MISSING"; exit 0; }
 r=\$(readlink -f "\$f")
