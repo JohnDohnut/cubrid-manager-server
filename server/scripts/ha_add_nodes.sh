@@ -1970,6 +1970,11 @@ st_peer_repl_start() {   # <no> <host>: copies from the other new slaves that he
 
 # ------------------------------------------------ E: existing nodes learn the new ones
 
+# existing_config <no> <host>: the existing node's files learn the new nodes (names, cubrid_ha.conf, databases.txt).
+# Before the new nodes' first log copy: a server of CBRD-28136 or later lets a log replicator in only from a host of
+# the ha_node_list / ha_replica_list in its cubrid_ha.conf (read from the file at each connection), so the master has
+# to list a new node before that node copies from it. Only the files: the running processes take them later (the
+# reload of existing_reload, or the full restart)
 st_existing_config() {   # <no> <host>
   local no=$1 h=$2 cubrid cubdb args=() news
   cubrid=$(kv "${NODE_INFO[$h]}" CUBRID); cubdb=${N_CUBDB[$h]:-$CUBRID_DATABASES}
@@ -1979,14 +1984,16 @@ st_existing_config() {   # <no> <host>
   # full restart: the undo starts the stopped nodes again, after the files below are back (the undo log runs
   # backwards), in the order of the old master first
   [ "$FULL_RESTART" = 1 ] && [ "$h" = "$MASTER_HOST" ] && undo_add "$no" "$MASTER_HOST" group_start "$IDLE_SEC" "$(join_by , "${D[@]}")" $(fr_specs)
-  # in the full restart the undo restarts every node (group_start): no reload into a running heartbeat
+  # in the full restart the undo restarts every node (group_start): no reload into a running heartbeat. Without it,
+  # the reload of existing_reload is undone by a reload after the files are back (written here, before the file
+  # undos: the undo log runs backwards); a reload when existing_reload did not run yet changes nothing
   [ "$FULL_RESTART" = 1 ] || undo_add "$no" "$h" reload
   # the names first: the reload starts log copies from the new nodes (new processes read cubrid_hosts.conf);
-  # cub_master itself keeps running on what it read when it started (restart_pending). In the full restart the new
-  # nodes do not run yet: the test asks the master (or nothing, on the master itself)
+  # cub_master itself keeps running on what it read when it started (restart_pending). The new nodes do not run HA
+  # yet at this point (this step comes before their first log copy): the test asks the master (or nothing, on the
+  # master itself)
   local peer=-
-  if [ "$FULL_RESTART" = 1 ]; then [ "$h" != "$MASTER_HOST" ] && peer=$MASTER_HOST
-  elif [ "$START_HA" = 1 ]; then peer=${NEW_HOST[0]}; elif [ "$h" != "$MASTER_HOST" ]; then peer=$MASTER_HOST; fi
+  [ "$h" != "$MASTER_HOST" ] && peer=$MASTER_HOST
   hosts_step "$no" "$h" "$peer" 1 1 || return 1
   undo_add "$no" "$h" undo_file "$cubrid/conf/cubrid_ha.conf" "$TAG.$no"
   on_node "$h" 60 0 conf_edit "$cubrid/conf/cubrid_ha.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "$h cubrid_ha.conf: $OUT"; return 1; }
@@ -1995,8 +2002,13 @@ st_existing_config() {   # <no> <host>
     undo_add "$no" "$h" undo_file "$cubdb/databases.txt" "$TAG.$no"
     on_node "$h" 60 0 dbtxt_add_hosts "$TAG.$no" "$news" "${D[@]}" || { fail config_edit_failed "$h databases.txt: $OUT"; return 1; }
   fi
-  # the full restart reads the files when the node starts again
-  [ "$FULL_RESTART" = 1 ] && return 0
+  return 0
+}
+
+# existing_reload <no> <host>: without the full restart, the existing node's heartbeat takes the files written by
+# existing_config (the place of that step until CBRD-28136: after the new nodes' HA start)
+st_existing_reload() {   # <no> <host>
+  local no=$1 h=$2
   on_node "$h" 300 0 reload || { fail command_failed "$h: cubrid heartbeat reload failed: $(one_line "$OUT")"; return 1; }
   # the reload result is read from heartbeat status, not from the exit code alone
   # N24.24-F33: a status without an answer is not "the node does not show"
@@ -3113,6 +3125,8 @@ build_steps() {
   for h in "${NEW_HOST[@]}"; do step_add S11 new_config "Write the new node's HA settings" "$h" ""; done
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S12 keep_old_db "Keep the old database aside" "$h" "$db"; done; done
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S13 restore "Restore" "$h" "$db"; done; done
+  # before the first log copy: the master has to list the new nodes (CBRD-28136), see st_existing_config
+  for h in $(existing_order); do step_add S17 existing_config "Add the new nodes to the HA settings (files)" "$h" ""; done
   for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S14 first_copylog "First copy of the replication log" "$h" "$db"; done; done
   if [ "$START_HA" = 1 ] && [ "$FULL_RESTART" = 0 ]; then
     for h in "${NEW_SLAVES[@]}"; do step_add S15 new_ha_start "Start HA on the new slave" "$h" ""; done
@@ -3121,7 +3135,9 @@ build_steps() {
       for h in "${NEW_SLAVES[@]}"; do step_add S16 peer_repl_start "Start replication between the new slaves" "$h" ""; done
     fi
   fi
-  for h in $(existing_order); do step_add S17 existing_config "Add the new nodes to the HA settings" "$h" ""; done
+  if [ "$FULL_RESTART" = 0 ]; then
+    for h in $(existing_order); do step_add S17 existing_reload "Reload HA on the existing node (it learns the new nodes)" "$h" ""; done
+  fi
   if [ "$FULL_RESTART" = 1 ]; then
     for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, then the CUBRID service" "$h" ""; done
     step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
@@ -3316,6 +3332,7 @@ run_step() {   # run_step <index>
     new_ha_start) st_new_ha_start "$no" "$h" ;;
     peer_repl_start) st_peer_repl_start "$no" "$h" ;;
     existing_config) st_existing_config "$no" "$h" ;;
+    existing_reload) st_existing_reload "$no" "$h" ;;
     existing_repl_start) st_existing_repl_start "$no" "$h" ;;
     full_stop) st_full_stop "$no" "$h" ;;
     full_start_master) st_full_start_master "$no" ;;
