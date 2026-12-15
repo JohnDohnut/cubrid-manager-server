@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261215.2
+SCRIPT_VERSION=5.0.0-20261215.3
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -573,10 +573,24 @@ node_mode() {   # node mode <db>... : "<db> <active|standby|...>"
 }
 
 # long-lived processes are started detached from everything this script holds open
+# close_fds: closes every descriptor above 2 of the calling shell. sshd on some hosts gives the session a copy of its
+# stderr as descriptor 6 (Rocky Linux 8 hosts here; not the test containers): a daemon that keeps it holds the ssh
+# session open, and the call never returns although its command ended (N24: heartbeat start on an existing node,
+# no answer after 600 s)
+close_fds() {
+  local f n
+  for f in /proc/$BASHPID/fd/*; do
+    n=${f##*/}
+    [[ $n =~ ^[0-9]+$ ]] && [ "$n" -gt 2 ] && eval "exec $n>&-" 2>/dev/null
+  done
+  return 0
+}
+
 node_detached() {   # node detached <command...>
   local out rc
   out=$(mktemp) || return 1
-  setsid "$@" </dev/null >"$out" 2>&1
+  # its own session, no descriptor of this call left to the daemons it starts (see close_fds)
+  ( close_fds; exec setsid "$@" ) </dev/null >"$out" 2>&1
   rc=$?
   cat "$out"
   rm -f "$out"
@@ -676,7 +690,7 @@ node_ha_start_bg() {
   rm -f "$f.out" "$f.rc"
   # M08: its end is read from these files: they must be writable before anything starts
   { : > "$f.out" && : > "$f.rc" && rm -f "$f.rc"; } 2>/dev/null || { echo "cannot write $f.out and $f.rc"; rm -f "$f.out" "$f.rc"; return 1; }
-  setsid bash -c 'cubrid heartbeat start > "$1.out" 2>&1 < /dev/null; echo $? > "$1.rc"' _ "$f" </dev/null >/dev/null 2>&1 &
+  ( close_fds; exec setsid bash -c 'cubrid heartbeat start > "$1.out" 2>&1 < /dev/null; echo $? > "$1.rc"' _ "$f" ) </dev/null >/dev/null 2>&1 &
   echo "STARTED $!"
 }
 node_ha_start_result() {
