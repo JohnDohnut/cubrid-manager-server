@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261215.1
+SCRIPT_VERSION=5.0.0-20261215.2
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -1147,10 +1147,18 @@ node_job_state() {
 }
 # apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
 # node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
-# folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>"
+# folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>".
+# "NOHA <path>": ha_mode is not on for <db> here (a single server becoming the master): no applylogdb keeps a position
+# then, and applyinfo -a refuses such a server ("not configured for HA"), so it is not asked. Judged by this node's
+# cubrid.conf, which applyinfo itself reads for that refusal, not by the message (written in the server's language)
 node_apply_rows() {
-  local db=$1 p q out c st cs
+  local db=$1 p q out c st cs hm
   shift
+  hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)
+  [ -n "$hm" ] || hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  case ${hm,,} in
+    ""|off|no) for p in "$@"; do echo "NOHA $p"; done; return 0 ;;
+  esac
   for p in "$@"; do
     # the row keeps the real path of the copy folder (applylogdb). applyinfo resolves the given path only when the
     # folder still exists (log_applier.c), so a removed folder under a symbolic link is asked for by both forms
