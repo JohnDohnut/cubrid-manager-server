@@ -4297,6 +4297,8 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       /* the command that may still run, and its node: the rollback is tried again after it ended there */
       response["blocked_node"] = job["blocked_node"];
       response["blocked_command"] = job["blocked_command"];
+      /* connection_gone (the job cannot log in there again), no_answer or still_running */
+      response["blocked_reason"] = job["blocked_reason"];
     }
   if (!job["rollback_failed_node"].empty ())
     {
