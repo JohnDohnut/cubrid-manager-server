@@ -317,7 +317,7 @@ lock_block_fn() { case $LOCKED in "running $UUID "*) printf 'blocked %s\n' "$UUI
 # ------------------------------------------------ agent and remote execution
 
 declare -A NODE_LOCAL=() NODE_INFO=() N_CUBRID=()
-OUT="" RC=0 ANSWERED_N=0 LAST_NOT_SENT=0 LAST_ACTION="" LAST_ARGS="" TIMED_OUT=0 CANCEL_KILLED=0 NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNDO_FAILED=0
+OUT="" RC=0 ANSWERED_N=0 LAST_NOT_SENT=0 LAST_ACTION="" LAST_ARGS="" TIMED_OUT=0 CANCEL_KILLED=0 NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNDO_FAILED=0 UNSENT_NO_ANSWER=0
 # Each command runs in the background so a cancel is noticed at once. interruptible: on cancel the client is
 # stopped (the agent then drops the transfer); otherwise the command is waited for, up to its limit.
 proc_alive() { local st; st=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; st=${st##*) }; [ "${st%% *}" != Z ]; }
@@ -446,7 +446,7 @@ on_node() {
   shift 3
   LAST_ACTION="$host $1" LAST_ARGS="${*:2}"
   log "$host: $*"
-  NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0
+  NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNSENT_NO_ANSWER=0 STILL_RUNNING=0
   call=$(mktemp "$JOB_DIR/call.XXXXXX")
   write_call "$call" "$@"
   # the command in flight: a rollback of a job that was killed reads it (it may still run on the node)
@@ -469,7 +469,9 @@ on_node() {
     RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L"
   elif [ -z "${N_CUBRID[$host]:-}" ] && ! discover_cubrid "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="cannot find CUBRID there: $OUT"
-    [ "${DISC_RC:-0}" = 124 ] && { TIMED_OUT=1; not_sent="$OUT"; }
+    # no answer while CUBRID was looked up there: the command itself was not sent (not TIMED_OUT, which means a
+    # command that may still run; UNSENT_NO_ANSWER keeps the "no answer" cause)
+    [ "${DISC_RC:-0}" = 124 ] && { UNSENT_NO_ANSWER=1; not_sent="$OUT"; }
     [ "${DISC_RC:-0}" = 255 ] && not_sent="$OUT"
   elif ! ssh_alive "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the connection to $host is gone"
@@ -491,7 +493,8 @@ on_node() {
   body=$(printf '%s\n' "$full" | awk '/^@@BEGIN$/ { on=1; next } /^@@END / { on=0; next } on')
   printf '%s\n' "$full" | sed 's/^/  /' >> "$LOG"
   # M28: a call that ran out of time says so first (the output so far follows)
-  if [ "$TIMED_OUT" = 1 ]; then OUT="no answer from $host in $limit s${body:+: $body}"; return $RC; fi
+  # the note on a line of its own: callers read the output lines by their first word (keep_old: MOVED, PARENT, CREATED)
+  if [ "$TIMED_OUT" = 1 ]; then OUT="no answer from $host in $limit s${body:+$'\n'$body}"; return $RC; fi
   if [ "$CANCEL_KILLED" = 1 ]; then OUT=$body; return $RC; fi
   if ! printf '%s\n' "$full" | grep -q '^@@END '; then
     NO_RESULT=1
@@ -1338,7 +1341,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     # row 129 (M33): the cause from the call itself (no "cm_ssh:" line is made anywhere): no answer in time, the host
     # gone, an ssh failure, or the node script's own error
     local code=precheck_failed
-    if [ "$TIMED_OUT" = 1 ]; then code=no_answer
+    if [ "$TIMED_OUT" = 1 ] || [ "$UNSENT_NO_ANSWER" = 1 ]; then code=no_answer
     elif [ "$CONN_LOST" = 1 ]; then code=unreachable
     elif [ "$NO_RESULT" = 1 ]; then code=ssh_failed
     fi
@@ -2254,7 +2257,8 @@ bg_result() {
     [ "$OUT" = RUNNING ] || return $rc
     # M08: still running after 300 s: it may go on, like a command that did not answer (no_response: nothing is undone
     # on top of it, the rollback checks it first)
-    [ "$(epoch)" -lt "$end" ] || { OUT="cubrid heartbeat start still runs after 300 s"; TIMED_OUT=1 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag; return 1; }
+    # (STILL_RUNNING: the node answered, the start still runs there: a stop on top of it is told as such, not as no answer)
+    [ "$(epoch)" -lt "$end" ] || { OUT="cubrid heartbeat start still runs after 300 s"; TIMED_OUT=1 STILL_RUNNING=1 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag; return 1; }
     sleep 2
   done
 }
@@ -3438,7 +3442,7 @@ master_guard() {   # master_guard <index>: before S9 record, before the first S1
     # M26: a state that could not be read is not a change of the master: the cause of the read is told
     if ! master_state; then
       local mcode=precheck_failed
-      if [ "$TIMED_OUT" = 1 ]; then mcode=no_answer
+      if [ "$TIMED_OUT" = 1 ] || [ "$UNSENT_NO_ANSWER" = 1 ]; then mcode=no_answer
       elif [ "$CONN_LOST" = 1 ]; then mcode=connection_lost
       elif [ "$NO_RESULT" = 1 ]; then mcode=ssh_failed
       fi
@@ -3654,8 +3658,12 @@ node_quiet() {
       BUSY_CMD="$act ${av[*]}"
       if [ "$LAST_NOT_SENT" = 1 ] && [ "$CONN_LOST" = 1 ]; then BUSY_NOTE="the connection to $h is gone" BUSY_REASON=connection_gone
       elif [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ]; then BUSY_NOTE="no answer" BUSY_REASON=no_answer
-      else BUSY_NOTE="$act still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)" BUSY_REASON=still_running
+      elif printf '%s\n' "$OUT" | grep -q '^BUSY'; then
+        BUSY_NOTE="$act still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)" BUSY_REASON=still_running
         BUSY_CMD=${BUSY_NOTE#* still runs there: }
+      else
+        # the node answered but the check itself failed or was refused: whether the command runs is not known
+        BUSY_NOTE="the check of $act failed there: $(one_line "$OUT" | cut -c1-200)" BUSY_REASON=check_failed
       fi
       return 1
     fi
@@ -3782,6 +3790,7 @@ rollback_all() {
         blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
         RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
         RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}" RB_BLOCK_REASON=no_answer
+        [ "$STILL_RUNNING" = 1 ] && RB_BLOCK_REASON=still_running
       elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
       else
         # the undo forms are idempotent: a stop that fails means something still runs there, and the node's later
@@ -4341,6 +4350,7 @@ finish() {   # finish <status>
     case ${JOB[blocked_reason]} in
       connection_gone) JOB[error_action]="The connection to $bn is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
       still_running) JOB[error_action]="A command still runs on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
+      check_failed) JOB[error_action]="Whether a command still runs on $bn could not be checked (${JOB[blocked_command]}): look on that node (ps -ef), then roll this job back again; other HA jobs stay locked until then" ;;
       *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
     esac
   fi
@@ -4735,6 +4745,9 @@ for i in "${!S_ID[@]}"; do
       why="got no answer"; [ "$TIMED_OUT" = 1 ] && why="got no answer in time"; [ "$CONN_LOST" = 1 ] && why="got no answer (the connection broke)"
       FAIL_MSG+="; the last call to ${LAST_ACTION%% *} (${LAST_ACTION#* }) $why"
     fi
+  elif [ "$UNSENT_NO_ANSWER" = 1 ]; then
+    # the node did not answer before anything was sent there: nothing can still run (no_answer, not no_response)
+    FAIL_CODE=no_answer; FAIL_MSG="no answer in time from ${LAST_ACTION%% *} before ${LAST_ACTION#* } was sent (nothing was started there): $FAIL_MSG"
   elif [ "$TIMED_OUT" = 1 ]; then
     if may_still_run "${LAST_ACTION#* }"; then FAIL_CODE=no_response; FAIL_MSG="no answer in time: $FAIL_MSG"
       # as for a broken connection: a later rollback checks first that the command no longer runs there
@@ -4785,6 +4798,7 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
   # and calls rollback (the lock stays until then)
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
+  [ "$STILL_RUNNING" = 1 ] && RB_BLOCK_REASON=${RB_BLOCK_REASON:-still_running}
   RB_BLOCK_REASON=${RB_BLOCK_REASON:-no_answer}
   finish rollback_blocked
 fi
