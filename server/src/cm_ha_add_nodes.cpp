@@ -1523,7 +1523,6 @@ namespace
       { "hostkey_mismatch", "Find out why the node's host key changed, then confirm the fingerprint again." },
       { "no_password_auth", "Allow PasswordAuthentication or KbdInteractiveAuthentication in the node's sshd." },
       { "auth_failed", "Check the password. If it is right, ask the node's administrator whether the account is locked or may log in." },
-      { "remote_shell_failed", "Check the account's login shell on the node." },
       { "cubrid_not_found", "Enter the account that CUBRID is installed for." },
       { "node_script_missing", "Check the node's CUBRID package: it has to include the manager server." },
       { "node_script_version_mismatch", "Install the same CUBRID package on the node." },
@@ -4297,7 +4296,8 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       /* the command that may still run, and its node: the rollback is tried again after it ended there */
       response["blocked_node"] = job["blocked_node"];
       response["blocked_command"] = job["blocked_command"];
-      /* connection_gone (the job cannot log in there again), no_answer or still_running */
+      /* connection_gone (the job cannot log in there again), no_answer, still_running, or check_failed (the check of
+         what still runs failed there) */
       response["blocked_reason"] = job["blocked_reason"];
     }
   if (!job["rollback_failed_node"].empty ())
