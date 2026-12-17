@@ -1508,7 +1508,7 @@ action_for() {
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
     master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
-    confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
+    confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart=yes)" ;;
     restart_needed_for_names) echo "Run again with HA started and without restart_later, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
@@ -4609,7 +4609,8 @@ if [ "$MODE" = apply ]; then
   if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 4 ] && [ "$CONFIRM_FULL" != 1 ]; then
     JOB[error]=confirm_full_restart
     JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, then the others)"
-    JOB[error_action]=$(action_for confirm_full_restart); finish fail
+    # a settings apply can also leave the restart for later (a node add with new host names cannot: restart_needed_for_names)
+    JOB[error_action]="$(action_for confirm_full_restart), or choose to restart later (restart_later=yes)"; finish fail
   fi
   # disabled: apply always does a full restart (no node restart to confirm)
   # if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 2 ] && [ "$CONFIRM_NODE" != 1 ]; then
