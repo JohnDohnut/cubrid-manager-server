@@ -4141,6 +4141,9 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
   if (action == "rollback")
     {
       note_rollback (true);
+      /* a new rollback can be cancelled again: the markers of the cancels sent before go */
+      unlink ((dir + "/cancel").c_str ());
+      unlink ((dir + "/cancel_rollback").c_str ());
     }
   pid_t watcher = -1;
   int exec_error = 0;
@@ -4336,9 +4339,19 @@ ha_status (Json::Value &request, Json::Value &response)
 	  response["recovery_phase"] = job["recovery_phase"];
 	}
     }
-  /* D21: a cancelled start leaves what it started booting ("<host>:<program>:<pid>[:<db>] ..."; <host>:unknown when
-     its end could not be checked): the next stop of that node ends it */
+  /* D21: a cancelled start leaves what it started booting ("<host>:<program>:<pid>[:<db>]", ";" between them;
+     <host>:unknown when its end could not be checked): the next stop of that node ends it */
   response["left_starting"] = job["left_starting"];
+  /* D21: a rollback stopped on a cancel (rollback_cancelled; the automatic one: auto_rollback_result): the step it
+     stopped before or in and its node, the undo lines left ("<host> <undo> <args>", ";" between them) and what the
+     starts it ended left running there (as left_starting) */
+  if (!job["rollback_stopped_node"].empty () || !job["rollback_remaining"].empty ())
+    {
+      response["rollback_stopped_step"] = job["rollback_stopped_step"];
+      response["rollback_stopped_node"] = job["rollback_stopped_node"];
+      response["rollback_remaining"] = job["rollback_remaining"];
+      response["rollback_left_starting"] = job["rollback_left_starting"];
+    }
   Json::Value dbs (Json::arrayValue);
   std::istringstream ds (job["db_names"]);
   string x;
@@ -4502,8 +4515,8 @@ ha_status (Json::Value &request, Json::Value &response)
       o["status"] = job["lock_owner_status"];
       response["lock_owner"] = o;
     }
-  /* the automatic rollback: asked for (yes|no), and what it did (rolled_back, rollback_failed, rollback_blocked, or
-     not_run with the reason) */
+  /* the automatic rollback: asked for (yes|no), and what it did (rolled_back, rollback_failed, rollback_blocked,
+     rollback_cancelled, or not_run with the reason) */
   response["auto_rollback"] = job["auto_rollback"];
   response["auto_rollback_result"] = job["auto_rollback_result"];
   response["auto_rollback_note"] = job["auto_rollback_note"];
@@ -4750,7 +4763,10 @@ ha_cancel (Json::Value &request, Json::Value &response)
       response["error"] = known ? "job_not_running" : "no_such_job";
       return fail_resp (response, "no such running job: " + uuid);
     }
-  if (access ((dir + "/cancel").c_str (), F_OK) != 0)
+  /* D21: one cancel per phase. A cancel of the run that came before (its marker) does not keep a cancel of the
+     rollback (the automatic one, or one by request) from being sent */
+  string marker = dir + (job["phase"] == "rollback" ? "/cancel_rollback" : "/cancel");
+  if (access (marker.c_str (), F_OK) != 0)
     {
       if (kill (pid, SIGTERM) != 0)
 	{
@@ -4759,7 +4775,7 @@ ha_cancel (Json::Value &request, Json::Value &response)
 	  response["error"] = e == ESRCH ? "job_not_running" : "cancel_failed";
 	  return fail_resp (response, string ("the cancel could not be sent to the job: ") + strerror (e));
 	}
-      std::ofstream out ((dir + "/cancel").c_str ());
+      std::ofstream out (marker.c_str ());
       out << time (NULL) << "\n";
     }
   response["uuid"] = uuid;

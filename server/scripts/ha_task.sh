@@ -119,6 +119,9 @@ umask 077
 NODE_SCRIPT_L="$CUBRID/share/cms/ha_node.sh"
 CANCEL=0
 IN_ROLLBACK=0
+# D21: a cancel during the rollback (RB_CANCEL): the rollback stops before its next undo line, or at once in a start
+# it waits for (that start is ended there); the job ends as rollback_cancelled and keeps the lock
+RB_CANCEL=0 RB_STOP_STEP="" RB_STOP_NODE=""
 
 usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options] (see the head of the file)"; }
 
@@ -579,8 +582,11 @@ call_why() { if [ "$TIMED_OUT" = 1 ]; then printf 'no answer in time'; else one_
 # (waiting_for, waiting_node, waiting_since; boot_state, recovery_percent, recovery_phase of the databases booting) and
 # a cancel ends them. Each look at the node is a short call: one without an answer only means "unknown this time".
 START_N=0
-# cancel_now: a cancel to act on (a rollback does not take one yet)
-cancel_now() { [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; }
+# cancel_now: a cancel to act on: of the run (CANCEL) outside the rollback, of the rollback (RB_CANCEL) in it
+# (CANCEL_ACTED: a cancel was acted on, so a rollback tells an undo ended by its cancel from one that failed)
+CANCEL_ACTED=0
+cancel_now() { { { [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; } || { [ "$RB_CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 1 ]; }; } && CANCEL_ACTED=1; }
+rb_trap() { trap 'RB_CANCEL=1; log "cancel requested: the rollback stops before its next undo (a start it waits for ends now)"' TERM INT; }
 # wait_gone <host>: M-03 (12-22, option B): 0 when the job's connection to <host> is gone, which ends a wait on that
 # node (connection_lost): the job cannot log in again (the passwords are used once and not kept), so it would never
 # see the node come back (a reboot). A node that only answers late is not gone. The one place to change this
@@ -615,19 +621,19 @@ wait_boot() {
   fi
 }
 # start_kill <host> <tag> [<db>...]: a cancelled start: its processes there end (bg_kill); what left them (cub_master,
-# servers of <db>) may go on booting: JOB[left_starting] ("<host>:<program>:<pid>[:<db>] ..."), stopped by the next stop
+# servers of <db>) may go on booting: JOB[left_starting] ("<host>:<program>:<pid>[:<db>];..."), stopped by the next stop
 start_kill() {
   local h=$1 tag=$2 x
   shift 2
   if on_node "$h" 60 0 bg_kill "$tag" "$@"; then
     while read -r _ x; do
-      [ -n "$x" ] && JOB[left_starting]+="${JOB[left_starting]:+ }$h:${x// /:}"
+      [ -n "$x" ] && JOB[left_starting]+="${JOB[left_starting]:+;}$h:${x// /:}"
     done < <(printf '%s\n' "$OUT" | grep '^LEFT ')
     job_write
     log "$h: the cancelled start was ended${JOB[left_starting]:+; left running: ${JOB[left_starting]}}"
   else
     log "$h: the cancelled start could not be ended ($(call_why)): it may still run there"
-    JOB[left_starting]+="${JOB[left_starting]:+ }$h:unknown"; job_write
+    JOB[left_starting]+="${JOB[left_starting]:+;}$h:unknown"; job_write
   fi
 }
 # start_cmd <host> <dbs, comma separated or empty> <action> [args...]: a start action of the node script (ha_start,
@@ -677,6 +683,8 @@ may_still_run() {
   return 1
 }
 trap 'CANCEL=1; log "cancel requested"' TERM INT
+# a rollback by request takes a cancel as a cancel of the rollback from its start
+[ "$ACTION" = rollback ] && rb_trap
 
 # ------------------------------------------------ inputs
 
@@ -1603,6 +1611,7 @@ action_for() {
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
+    rollback_cancelled) echo "The rollback was cancelled: what is in rollback_remaining was not undone. Roll this job back again to go on (what was undone is skipped)" ;;
     busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <job> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
     lock_owner_unreachable) echo "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty \$CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid" ;;
     stale_group_lock) echo "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over" ;;
@@ -2229,6 +2238,8 @@ wait_active() {
       ( on_node "$h" 120 0 mode "$@"; printf '%s' "$OUT" > "$f.m"; printf '%s' "$RC" > "$f.rc" ) &
       pid=$!
       while proc_alive "$pid"; do
+        # a cancel first (M01), also while the old master's state is read
+        cancel_now && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; OUT="cancelled"; rm -f "$f" "$f".*; wait_clear; return 130; }
         wa_check_watch || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$f" "$f".*; wait_clear; return 2; }
         proc_alive "$pid" && sleep 1
       done
@@ -2247,7 +2258,11 @@ wait_active() {
       OUT="the connection to $h broke while waiting for it to become active (the job cannot log in again)"; rm -f "$f"; wait_clear; return 3
     fi
     wait_boot "$h" "${waiting[@]}"
-    if [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rm -f "$f"; wait_clear; return 2; }; sleep 1; else sleep 3; fi
+    if [ ${#WA_WATCH[@]} -gt 0 ]; then
+      cancel_now && { OUT="cancelled"; rm -f "$f"; wait_clear; return 130; }
+      wa_check_watch || { rm -f "$f"; wait_clear; return 2; }; sleep 1
+    else sleep 3
+    fi
   done
 }
 
@@ -2591,6 +2606,8 @@ group_start() {
     ha_surely_off "$h" && continue
     on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
   done
+  # a cancel (D21) after the stops: nothing more is started
+  cancel_now && { OUT="cancelled before the group started again"; GS_FAIL_NODE=$mh GS_FAIL_CMD="group_start"; return 1; }
   on_node "$mh" 60 0 ha_start_bg "$bgtag" || { gs_failed; return 1; }
   bgs+=("$mh")
   for (( i=1; i<${#specs[@]}; i++ )); do
@@ -2607,6 +2624,7 @@ group_start() {
   JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
   for s in "${specs[@]}"; do
     h=${s%%/*}
+    cancel_now && { OUT="cancelled before $h started"; GS_FAIL_NODE=$h GS_FAIL_CMD="group_start"; return 1; }
     if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || { gs_failed; return 1; }
     else
       ha_state "$h"; case $? in 1) start_cmd "$h" "$(join_by , "${dbs[@]}")" ha_start || { gs_failed; return 1; } ;; 2) gs_failed "$h"; return 1 ;; esac
@@ -3414,7 +3432,9 @@ node_quiet() {
 CONVERT_LAST=0
 rollback_all() {
   IN_ROLLBACK=1
-  trap '' TERM INT
+  rb_trap
+  local ls0=${JOB[left_starting]:-} cancelled=0
+  JOB[rollback_stopped_step]="" JOB[rollback_stopped_node]="" JOB[rollback_remaining]="" JOB[rollback_left_starting]=""
   job_set phase rollback
   log "rolling back"
   [ -s "$UNDO" ] || { log "nothing to undo"; return 0; }
@@ -3472,6 +3492,13 @@ rollback_all() {
       if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) abandoned "$h: not undone (the node was abandoned)"; fi
       continue
     fi
+    # a cancel (D21): this line and the ones after it are left for the next rollback
+    if [ "$RB_CANCEL" = 1 ]; then
+      [ "$cancelled" = 1 ] || { cancelled=1; RB_STOP_NODE=$h; RB_STOP_STEP=${S_TITLE[$((step - 1))]:-undo of $kind}; log "rollback cancelled before the undo of $kind on $h"; }
+      unrestored+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried (the rollback was cancelled)"; fi
+      continue
+    fi
     if [ -n "${dead[$h]:-}" ]; then
       unrestored+="$h $kind ${args//$'\t'/ };"
       # not tried (on hold): the next rollback tries it; rollback_failed is kept for an undo that was tried and failed
@@ -3500,7 +3527,7 @@ rollback_all() {
     fi
     # an undo that calls fail() (group_start) does not replace the job's own failure
     local fc=$FAIL_CODE fm=$FAIL_MSG ud
-    FAIL_MSG=""
+    FAIL_MSG="" CANCEL_ACTED=0
     if undo_one "$h" "$kind" "${a[@]}"; then
       FAIL_CODE=$fc FAIL_MSG=$fm
       printf 'D\t%s\n' "$n" >> "$UNDO"
@@ -3511,6 +3538,13 @@ rollback_all() {
         if [ ${#S_ID[@]} -ge "${SUPSTEP[$sx]}" ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_failed ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_not_tried ]; then step_set $((SUPSTEP[$sx] - 1)) rolled_back; fi
       done
       if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ] && [ "${S_STATE[$((step - 1))]}" != rollback_not_tried ]; then step_set $((step - 1)) rolled_back; fi
+    elif [ "$RB_CANCEL" = 1 ] && [ "$CANCEL_ACTED" = 1 ] && [ "$NO_RESULT" != 1 ] && [ "$TIMED_OUT" != 1 ]; then
+      # cancelled in that undo (a start it waited for was ended): left for the next rollback, not a failure
+      FAIL_CODE=$fc FAIL_MSG=$fm
+      [ "$cancelled" = 1 ] || { cancelled=1; RB_STOP_NODE=${GS_FAIL_NODE:-$h}; RB_STOP_STEP=${S_TITLE[$((step - 1))]:-undo of $kind}; log "rollback cancelled during the undo of $kind on $h"; }
+      unrestored+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: cancelled while it was undone"; fi
+      GS_FAIL_NODE="" GS_FAIL_CMD=""
     else
       ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
       [ -n "$ud" ] || ud=$(out_cause "$OUT")
@@ -3545,8 +3579,16 @@ rollback_all() {
   done
   JOB[unrestored]=$unrestored
   [ -z "$unrestored" ] && JOB[kept]=""
+  if [ "$cancelled" = 1 ]; then
+    # what is left (";" between the undo lines) and what the ended starts left booting in this rollback
+    local lsr=${JOB[left_starting]:-}
+    [ -n "$ls0" ] && lsr=${lsr#"$ls0"} && lsr=${lsr#;}
+    JOB[rollback_stopped_step]=$RB_STOP_STEP JOB[rollback_stopped_node]=$RB_STOP_NODE
+    JOB[rollback_remaining]=${unrestored%;} JOB[rollback_left_starting]=$lsr
+  fi
   job_write
   [ "$blocked" = 1 ] && return 2
+  [ "$cancelled" = 1 ] && return 3
   [ -z "$unrestored" ]
 }
 
@@ -3969,6 +4011,22 @@ hold_lock() {
 }
 
 # rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
+# rb_cancelled [auto]: the rollback stopped on a cancel (rollback_all 3); a rollback by request takes the error, the
+# automatic one keeps the run's own and says it in the message
+rb_cancelled() {
+  local m="the rollback was cancelled before ${RB_STOP_STEP:-its next undo}${RB_STOP_NODE:+ on $RB_STOP_NODE}; not undone: ${JOB[rollback_remaining]:-nothing}"
+  [ -n "${JOB[rollback_left_starting]:-}" ] && m+="; a start that was ended there left running: ${JOB[rollback_left_starting]}"
+  # an undo that failed before the cancel stays in the report (rollback_failed_*)
+  if [ -n "$RB_FAILS" ]; then
+    m+="; could not undo: $RB_FAILS"
+    JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200) JOB[rollback_failed_output]=$RB_FAIL_OUT
+  fi
+  if [ "${1:-}" = auto ]; then JOB[message]="${JOB[message]:+${JOB[message]}; }$m"
+  else JOB[error]=rollback_cancelled JOB[message]=$m
+  fi
+  JOB[error_action]=$(action_for rollback_cancelled)
+  [ -n "${JOB[rollback_left_starting]:-}" ] && JOB[error_action]+=". Processes a cancelled start left running (rollback_left_starting) may still boot there: the next rollback goes on with them (it stops what it has to stop first)"
+}
 rb_incomplete() {
   JOB[error]=rollback_incomplete
   JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200)
@@ -4063,6 +4121,8 @@ finish() {   # finish <status>
     fi ;;
   rollback_failed)
     { [ -n "${JOB[unrestored]:-}" ] || group_down || [ "${JOB[error]:-}" = rollback_incomplete ]; } && [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback did not finish" ;;
+  rollback_cancelled)
+    [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback was cancelled" ;;
   esac
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
@@ -4232,6 +4292,7 @@ if [ "$ACTION" = rollback ]; then
     rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; rb_result; [ -n "$RB_ACTION" ] && JOB[error_action]=$RB_ACTION; finish rolled_back; }
     rb_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
   fi
+  [ $rb = 3 ] && { rb_cancelled; finish rollback_cancelled; }
   JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
   [ $rb = 2 ] && finish rollback_blocked
   rb_incomplete
@@ -4494,6 +4555,11 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # and calls rollback (the lock stays until then)
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
   [ "$STILL_RUNNING" = 1 ] && RB_BLOCK_REASON=${RB_BLOCK_REASON:-still_running}
+  # the job's connection to that node is gone (M-03: connection_lost): the rollback needs the passwords again there
+  if [ "$CONN_LOST" = 1 ]; then
+    RB_BLOCK_REASON=${RB_BLOCK_REASON:-connection_gone}
+    JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} broke while ${LAST_ACTION#* } may still run there, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked, the lock stays)"
+  fi
   RB_BLOCK_REASON=${RB_BLOCK_REASON:-no_answer}
   finish rollback_blocked
 fi
@@ -4530,6 +4596,11 @@ if [ $rb = 0 ]; then
   finish fail
 fi
 JOB[undone]=partly
+if [ $rb = 3 ]; then
+  JOB[auto_rollback_result]=rollback_cancelled
+  rb_cancelled auto
+  finish rollback_cancelled
+fi
 [ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
 if [ $rb = 2 ]; then
   JOB[auto_rollback_result]=rollback_blocked
