@@ -2608,11 +2608,10 @@ group_start() {
   log "rollback: ${JOB[detail]}"
   for (( i=${#specs[@]}-1; i>=0; i-- )); do
     IFS=/ read -r h b m g o <<< "${specs[$i]}"
-    # the old master stops last: from here the group is stopped until it is active again (group_down, also when
-    # this rollback is cancelled or fails before that)
+    ha_surely_off "$h" || on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
+    # the old master stops last: once its stop is done (or it surely runs no HA) the group is stopped until it is
+    # active again (group_down, also when this rollback is cancelled, fails or is blocked before that)
     [ "$i" = 0 ] && ! group_down && { JOB[rb_down_at]=$(epoch); job_write; }
-    ha_surely_off "$h" && continue
-    on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
   done
   # a cancel (D21) after the stops (the stop of a node is not cut short): the group stays stopped, nothing is started
   cancel_now && { OUT="cancelled before the group started again"; GS_FAIL_NODE=$mh GS_FAIL_CMD="group_start"; return 1; }
@@ -3999,14 +3998,18 @@ undo_pending() { [ -s "$UNDO" ] && awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 =
 group_down() { { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; } || [ -n "${JOB[rb_down_at]:-}" ]; }
 # hold_lock <why>: the job keeps the HA lock (other jobs are refused) until it is rolled back. A job never lets the
 # lock go while the HA group is stopped, nor with changes not undone (another job would work on top of them)
+# group_down_note: "The HA group is stopped (since <when the old master stopped>)"
+group_down_note() {
+  local since=${JOB[full_down_at]:-}
+  [ -n "${JOB[full_downtime_sec]:-}" ] && since=${JOB[rb_down_at]:-$since}
+  printf 'The HA group is stopped (since %s)' "$(date -d "@$since" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$since")"
+}
 hold_lock() {
   JOB[lock_held]=yes
   local a
   if group_down; then
     JOB[group_down]=yes
-    local since=${JOB[full_down_at]:-}
-    [ -n "${JOB[full_downtime_sec]:-}" ] && since=${JOB[rb_down_at]:-$since}
-    a="The HA group is stopped (since $(date -d "@$since" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$since"))"
+    a=$(group_down_note)
     # the undo that starts the group (group_start) belongs to the old master: left out with it
     local gs
     gs=$(awk -F'\t' '$1 == "U" && $5 == "group_start" { print $4; exit }' "$UNDO" 2>/dev/null); gs=${gs:-$MASTER_HOST}
@@ -4148,6 +4151,8 @@ finish() {   # finish <status>
       check_failed) JOB[error_action]="Whether a command still runs on $bn could not be checked (${JOB[blocked_command]}): look on that node (ps -ef), then roll this job back again; other HA jobs stay locked until then" ;;
       *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
     esac
+    # blocked with the HA group stopped (the run's full restart, or this rollback's group_start): said first
+    if group_down; then JOB[group_down]=yes; JOB[error_action]="$(group_down_note). ${JOB[error_action]}"; fi
   fi
   # a rollback without abandoned nodes: what was left there, and what to do before such a machine starts again
   if [ ${#ABANDON[@]} -gt 0 ]; then
