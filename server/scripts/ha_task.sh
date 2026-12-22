@@ -682,7 +682,10 @@ may_still_run() {
   esac
   return 1
 }
-trap 'CANCEL=1; log "cancel requested"' TERM INT
+# a cancel after the run's steps ended (RUN_DONE: it fails and the automatic rollback is coming) is the cancel of that
+# rollback (the job file still says phase run until it starts)
+RUN_DONE=0
+trap 'if [ "$RUN_DONE" = 1 ]; then RB_CANCEL=1; log "cancel requested: the automatic rollback stops before its first undo"; else CANCEL=1; log "cancel requested"; fi' TERM INT
 # a rollback by request takes a cancel as a cancel of the rollback from its start
 [ "$ACTION" = rollback ] && rb_trap
 
@@ -2316,8 +2319,9 @@ fr_wait_master() {
     else note+="; $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
     fi
   done
-  # M06: why the old master did not get there, from its own heartbeat start (its output and exit status)
-  if [ -n "${FR_MASTER_BGTAG:-}" ]; then
+  # M06: why the old master did not get there, from its own heartbeat start (its output and exit status); not on a
+  # connection that is gone (rc 3)
+  if [ $rc = 2 ] && [ -n "${FR_MASTER_BGTAG:-}" ]; then
     on_node "$mh" 30 0 ha_start_result "$FR_MASTER_BGTAG"
     case $OUT in
       RUNNING*) note+="; cubrid heartbeat start on $mh still runs" ;;
@@ -2326,8 +2330,9 @@ fr_wait_master() {
     esac
   fi
   FR_MASTER_BGTAG=""
-  # the nodes that may still run HA (their stop failed): a field of their own (row 254)
-  JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write
+  # the nodes that may still run HA (their stop failed): a field of their own (row 254); only for the stall
+  # (master_start_stalled), a gone connection (connection_lost) says them in its message
+  [ $rc = 2 ] && { JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write; }
   [ -n "$WA_TAKEOVER" ] && log "full start: $note: its HA was stopped"
   OUT="$note. The nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}, the others were not started, and $mh is left as it is"
   return $rc
@@ -2603,10 +2608,13 @@ group_start() {
   log "rollback: ${JOB[detail]}"
   for (( i=${#specs[@]}-1; i>=0; i-- )); do
     IFS=/ read -r h b m g o <<< "${specs[$i]}"
+    # the old master stops last: from here the group is stopped until it is active again (group_down, also when
+    # this rollback is cancelled or fails before that)
+    [ "$i" = 0 ] && ! group_down && { JOB[rb_down_at]=$(epoch); job_write; }
     ha_surely_off "$h" && continue
     on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
   done
-  # a cancel (D21) after the stops: nothing more is started
+  # a cancel (D21) after the stops (the stop of a node is not cut short): the group stays stopped, nothing is started
   cancel_now && { OUT="cancelled before the group started again"; GS_FAIL_NODE=$mh GS_FAIL_CMD="group_start"; return 1; }
   on_node "$mh" 60 0 ha_start_bg "$bgtag" || { gs_failed; return 1; }
   bgs+=("$mh")
@@ -2621,7 +2629,9 @@ group_start() {
   FR_BGTAG=(); for h in "${bgs[@]}"; do FR_BGTAG[$h]=$bgtag; done
   FR_ALSO_WATCH=(); for s in "${specs[@]:1}"; do h=${s%%/*}; [[ " ${bgs[*]} " == *" $h "* ]] || FR_ALSO_WATCH+=("$h"); done
   fr_wait_master "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || { GS_FAIL_NODE=$mh GS_FAIL_CMD="wait for active"; return 1; }
-  JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
+  # the downtime of the run's full restart is kept; it is set here only when the group was down since the run
+  [ -n "${JOB[full_downtime_sec]:-}" ] || JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} ))
+  JOB[rb_down_at]=""; job_write
   for s in "${specs[@]}"; do
     h=${s%%/*}
     cancel_now && { OUT="cancelled before $h started"; GS_FAIL_NODE=$h GS_FAIL_CMD="group_start"; return 1; }
@@ -3429,7 +3439,7 @@ node_quiet() {
 }
 
 # the promotion steps (convert_*) are undone only with --rollback-convert, unless the promotion itself failed
-CONVERT_LAST=0
+CONVERT_LAST=0 RB_DONE_N=0
 rollback_all() {
   IN_ROLLBACK=1
   rb_trap
@@ -3529,7 +3539,7 @@ rollback_all() {
     local fc=$FAIL_CODE fm=$FAIL_MSG ud
     FAIL_MSG="" CANCEL_ACTED=0
     if undo_one "$h" "$kind" "${a[@]}"; then
-      FAIL_CODE=$fc FAIL_MSG=$fm
+      FAIL_CODE=$fc FAIL_MSG=$fm RB_DONE_N=$(( RB_DONE_N + 1 ))
       printf 'D\t%s\n' "$n" >> "$UNDO"
       # the later changes of that file are covered by this copy from before the job
       local sx
@@ -3538,8 +3548,9 @@ rollback_all() {
         if [ ${#S_ID[@]} -ge "${SUPSTEP[$sx]}" ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_failed ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_not_tried ]; then step_set $((SUPSTEP[$sx] - 1)) rolled_back; fi
       done
       if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ] && [ "${S_STATE[$((step - 1))]}" != rollback_not_tried ]; then step_set $((step - 1)) rolled_back; fi
-    elif [ "$RB_CANCEL" = 1 ] && [ "$CANCEL_ACTED" = 1 ] && [ "$NO_RESULT" != 1 ] && [ "$TIMED_OUT" != 1 ]; then
-      # cancelled in that undo (a start it waited for was ended): left for the next rollback, not a failure
+    elif [ "$RB_CANCEL" = 1 ] && [ "$CANCEL_ACTED" = 1 ]; then
+      # cancelled in that undo (a start it waited for was ended): left for the next rollback, not a failure. A call
+      # of the cancel itself that got no answer (bg_kill: left_starting <node>:unknown, a stop) does not make it one
       FAIL_CODE=$fc FAIL_MSG=$fm
       [ "$cancelled" = 1 ] || { cancelled=1; RB_STOP_NODE=${GS_FAIL_NODE:-$h}; RB_STOP_STEP=${S_TITLE[$((step - 1))]:-undo of $kind}; log "rollback cancelled during the undo of $kind on $h"; }
       unrestored+="$h $kind ${args//$'\t'/ };"
@@ -3983,8 +3994,9 @@ group_lock_free() {
 
 # undo_pending: the undo log has a change not undone yet
 undo_pending() { [ -s "$UNDO" ] && awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 == "D" && ($2 in u) { delete u[$2]; n-- } END { exit !(n > 0) }' "$UNDO"; }
-# group_down: a full restart stopped the group and the old master was not seen active since
-group_down() { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; }
+# group_down: a full restart stopped the group and the old master was not seen active since, or a rollback's
+# group_start stopped it (rb_down_at) and it did not become active again
+group_down() { { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; } || [ -n "${JOB[rb_down_at]:-}" ]; }
 # hold_lock <why>: the job keeps the HA lock (other jobs are refused) until it is rolled back. A job never lets the
 # lock go while the HA group is stopped, nor with changes not undone (another job would work on top of them)
 hold_lock() {
@@ -3992,7 +4004,9 @@ hold_lock() {
   local a
   if group_down; then
     JOB[group_down]=yes
-    a="The HA group is stopped (since $(date -d "@${JOB[full_down_at]}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${JOB[full_down_at]}"))"
+    local since=${JOB[full_down_at]:-}
+    [ -n "${JOB[full_downtime_sec]:-}" ] && since=${JOB[rb_down_at]:-$since}
+    a="The HA group is stopped (since $(date -d "@$since" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$since"))"
     # the undo that starts the group (group_start) belongs to the old master: left out with it
     local gs
     gs=$(awk -F'\t' '$1 == "U" && $5 == "group_start" { print $4; exit }' "$UNDO" 2>/dev/null); gs=${gs:-$MASTER_HOST}
@@ -4161,7 +4175,7 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|auto_rollback|auto_rollback_result|auto_rollback_note|old_records|old_records_tables|old_records_result) JOB[${kvl%%=*}]=${kvl#*=} ;;
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|rb_down_at|auto_rollback|auto_rollback_result|auto_rollback_note|old_records|old_records_tables|old_records_result) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
   # the job as it was: put back if the rollback fails before it undoes anything (rb_not_started)
@@ -4530,6 +4544,7 @@ for i in "${!S_ID[@]}"; do
   failed_at=$i
   break
 done
+RUN_DONE=1
 
 if [ "$failed_at" -lt 0 ]; then
   # the copies of the edited files (<file>.bak.<job>.<step>) stay for reference
@@ -4595,7 +4610,8 @@ if [ $rb = 0 ]; then
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi
-JOB[undone]=partly
+# nothing undone (cancelled, blocked or failed at its first undo): no
+JOB[undone]=partly; [ "$RB_DONE_N" = 0 ] && JOB[undone]=no
 if [ $rb = 3 ]; then
   JOB[auto_rollback_result]=rollback_cancelled
   rb_cancelled auto

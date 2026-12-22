@@ -4763,10 +4763,13 @@ ha_cancel (Json::Value &request, Json::Value &response)
       response["error"] = known ? "job_not_running" : "no_such_job";
       return fail_resp (response, "no such running job: " + uuid);
     }
-  /* D21: one cancel per phase. A cancel of the run that came before (its marker) does not keep a cancel of the
-     rollback (the automatic one, or one by request) from being sent */
-  string marker = dir + (job["phase"] == "rollback" ? "/cancel_rollback" : "/cancel");
-  if (access (marker.c_str (), F_OK) != 0)
+  /* D21: one cancel of the rollback (the automatic one, or one by request); a cancel of the run that came before
+     does not keep it from being sent. In the run every cancel is sent: the script takes one that comes after the
+     run's steps ended (the job file still says phase run) as the cancel of the automatic rollback, and a repeated
+     one in the run does nothing more */
+  bool in_rollback = job["phase"] == "rollback";
+  string marker = dir + (in_rollback ? "/cancel_rollback" : "/cancel");
+  if (!in_rollback || access (marker.c_str (), F_OK) != 0)
     {
       if (kill (pid, SIGTERM) != 0)
 	{
