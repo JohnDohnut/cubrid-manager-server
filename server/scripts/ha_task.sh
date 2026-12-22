@@ -447,7 +447,7 @@ on_node() {
   shift 3
   LAST_ACTION="$host $1" LAST_ARGS="${*:2}"
   log "$host: $*"
-  NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNSENT_NO_ANSWER=0 STILL_RUNNING=0
+  NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNSENT_NO_ANSWER=0
   call=$(mktemp "$JOB_DIR/call.XXXXXX")
   write_call "$call" "$@"
   # the command in flight: a rollback of a job that was killed reads it (it may still run on the node)
@@ -2322,7 +2322,9 @@ fr_wait_master() {
   # M06: why the old master did not get there, from its own heartbeat start (its output and exit status); not on a
   # connection that is gone (rc 3)
   if [ $rc = 2 ] && [ -n "${FR_MASTER_BGTAG:-}" ]; then
-    on_node "$mh" 30 0 ha_start_result "$FR_MASTER_BGTAG"
+    if [ "${FR_MASTER_HB_END_TAG:-}" = "$FR_MASTER_BGTAG" ]; then OUT=$FR_MASTER_HB_END   # read by full_master_server
+    else on_node "$mh" 30 0 ha_start_result "$FR_MASTER_BGTAG"
+    fi
     case $OUT in
       RUNNING*) note+="; cubrid heartbeat start on $mh still runs" ;;
       *"RC "*) note+="; cubrid heartbeat start on $mh ended with $(printf '%s\n' "$OUT" | sed -n 's/^RC //p' | tail -1): $(printf '%s\n' "$OUT" | grep -v '^RC ' | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)" ;;
@@ -2416,7 +2418,10 @@ st_full_start_master() {   # <no>
 # full_master_server <no>: the old master's servers run again (to-be-active is enough: they take connections), so
 # the new nodes' first log copy finds a server that has read the new names
 st_full_master_server() {   # <no>: no time limit (D21: waiting_for master_server, the boot of the databases there)
-  local db missing
+  local db missing i tag=""
+  # the old master's background heartbeat start (full_start_master): its end is read while its servers are missing, and
+  # a cancel ends it there
+  for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_master ] && tag="$TAG.$((i + 1))"; done
   wait_set master_server "$MASTER_HOST"
   while :; do
     missing=""
@@ -2429,7 +2434,27 @@ st_full_master_server() {   # <no>: no time limit (D21: waiting_for master_serve
       wait_clear; gone_flags "$MASTER_HOST" ha_start_bg
       fail connection_lost "$MASTER_HOST: the connection broke while waiting for its servers to start (the job cannot log in again)"; return 1
     fi
-    cancel_now && { wait_clear; fail cancelled cancelled; return 1; }
+    if cancel_now; then
+      [ -n "$tag" ] && start_kill "$MASTER_HOST" "hb.$tag" "${D[@]}"
+      wait_clear; fail cancelled "cancelled while waiting for the servers of ${D[*]} on $MASTER_HOST (its cubrid heartbeat start was ended)"; return 1
+    fi
+    # the heartbeat start ended with an error and the servers do not run: it failed (no wait for a start that is over)
+    # (ha_start_result answers with a failure when the start failed, and its end is read once: its files go then)
+    if [ -n "$tag" ] && [ -n "$missing" ]; then
+      on_node "$MASTER_HOST" 60 0 ha_start_result "$tag"
+      if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$'; then
+        local hrc
+        hrc=$(printf '%s\n' "$OUT" | sed -n 's/^RC \([0-9]*\)$/\1/p' | tail -1)
+        if [ "$hrc" != 0 ]; then
+          wait_clear
+          fail command_failed "$MASTER_HOST: cubrid heartbeat start ended with $hrc and the servers of${missing} do not run: $(printf '%s\n' "$OUT" | grep -v '^RC ' | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)"
+          return 1
+        fi
+        # it ended well: kept for the stall note of full_wait_master (M06), the files are gone
+        FR_MASTER_HB_END=$OUT FR_MASTER_HB_END_TAG=$tag; tag=""
+      elif [ "$OUT" = NOT_STARTED ]; then tag=""
+      fi
+    fi
     wait_boot "$MASTER_HOST" ${missing:-"${D[@]}"}
     sleep 3
   done
@@ -2592,7 +2617,7 @@ rb_check_ha() {
 GS_FAIL_NODE="" GS_FAIL_CMD=""
 gs_failed() { GS_FAIL_NODE=${1:-${LAST_ACTION%% *}} GS_FAIL_CMD="${LAST_ACTION#* } ${LAST_ARGS}"; }
 group_start() {
-  local dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o
+  local dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o rc
   IFS=, read -ra dbs <<< "$1"
   shift
   specs=()
@@ -2627,7 +2652,13 @@ group_start() {
   FR_MASTER_BGTAG=$bgtag
   FR_BGTAG=(); for h in "${bgs[@]}"; do FR_BGTAG[$h]=$bgtag; done
   FR_ALSO_WATCH=(); for s in "${specs[@]:1}"; do h=${s%%/*}; [[ " ${bgs[*]} " == *" $h "* ]] || FR_ALSO_WATCH+=("$h"); done
-  fr_wait_master "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || { GS_FAIL_NODE=$mh GS_FAIL_CMD="wait for active"; return 1; }
+  fr_wait_master "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}"; rc=$?
+  if [ $rc != 0 ]; then
+    GS_FAIL_NODE=$mh GS_FAIL_CMD="wait for active"
+    # M-03: the connection to the old master is gone: its heartbeat start may still run there (blocked, connection_gone)
+    [ $rc = 3 ] && { gone_flags "$mh" ha_start_bg; LAST_ARGS=$bgtag; }
+    return 1
+  fi
   # the downtime of the run's full restart is kept; it is set here only when the group was down since the run
   [ -n "${JOB[full_downtime_sec]:-}" ] || JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} ))
   JOB[rb_down_at]=""; job_write
@@ -3574,7 +3605,8 @@ rollback_all() {
         blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
         RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
         RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}" RB_BLOCK_REASON=no_answer
-        [ "$STILL_RUNNING" = 1 ] && RB_BLOCK_REASON=still_running
+        # the job's connection to that node is gone (M-03): the rollback needs the passwords again there
+        [ "$CONN_LOST" = 1 ] && RB_BLOCK_REASON=connection_gone
       elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
       else
         # the undo forms are idempotent: a stop that fails means something still runs there, and the node's later
@@ -4478,7 +4510,7 @@ fi
 
 fi   # add mode
 
-# late_steps_only <index>: from that step on only tidying is left (cleanup, the copies of the applied settings)
+# late_steps_only <index>: from that step on only tidying is left (cleanup)
 late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[$k]} in cleanup) ;; *) return 1 ;; esac; done; return 0; }
 failed_at=-1
 for i in "${!S_ID[@]}"; do
@@ -4511,6 +4543,10 @@ for i in "${!S_ID[@]}"; do
     fi
     FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} could not be followed: $FAIL_MSG"
     FAIL_CODE=state_write_failed
+  elif [ "$CANCEL" = 1 ] && { [ "$FAIL_CODE" = cancelled ] || [ "$CANCEL_KILLED" = 1 ]; }; then
+    # ended by the cancel (a start it waited for was ended there): cancelled, also when the call that ended it got no
+    # answer (left_starting <node>:unknown); the rollback stops that node first
+    FAIL_CODE=cancelled
   elif [ "$FAIL_CODE" = master_changed ]; then :
   elif [ "$FAIL_CODE" = master_start_stalled ]; then
     # the step's own finding: the old master did not become active (a status call without an answer counts as no
@@ -4574,7 +4610,6 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
   # and calls rollback (the lock stays until then)
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
-  [ "$STILL_RUNNING" = 1 ] && RB_BLOCK_REASON=${RB_BLOCK_REASON:-still_running}
   # the job's connection to that node is gone (M-03: connection_lost): the rollback needs the passwords again there
   if [ "$CONN_LOST" = 1 ]; then
     RB_BLOCK_REASON=${RB_BLOCK_REASON:-connection_gone}
