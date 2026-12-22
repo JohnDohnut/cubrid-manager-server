@@ -633,7 +633,12 @@ start_kill() {
     log "$h: the cancelled start was ended${JOB[left_starting]:+; left running: ${JOB[left_starting]}}"
   else
     log "$h: the cancelled start could not be ended ($(call_why)): it may still run there"
-    JOB[left_starting]+="${JOB[left_starting]:+;}$h:unknown"; job_write
+    JOB[left_starting]+="${JOB[left_starting]:+;}$h:unknown"
+    # as for a lost connection: a rollback first checks there that no start or stop still runs (node_quiet: busy
+    # ha_start_bg, any "cubrid ... start|stop" of this account), and is blocked when it cannot tell
+    [[ " ${JOB[lost_nodes]:-} " == *" $h "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$h"
+    [[ ${JOB[lost_actions]:-} == *"$h ha_start_bg $tag;"* ]] || JOB[lost_actions]+="$h ha_start_bg $tag;"
+    job_write
   fi
 }
 # start_cmd <host> <dbs, comma separated or empty> <action> [args...]: a start action of the node script (ha_start,
@@ -2445,6 +2450,16 @@ st_full_master_server() {   # <no>: no time limit (D21: waiting_for master_serve
       if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$'; then
         local hrc
         hrc=$(printf '%s\n' "$OUT" | sed -n 's/^RC \([0-9]*\)$/\1/p' | tail -1)
+        # the servers may have started between the look above and this end: looked at once more
+        local end=$OUT
+        if [ "$hrc" != 0 ] && on_node "$MASTER_HOST" 60 0 server_pids "${D[@]}"; then
+          missing=""
+          for db in "${D[@]}"; do
+            printf '%s\n' "$OUT" | awk -v d="$db" '$1 == d && $2 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' || missing+=" $db"
+          done
+          [ -z "$missing" ] && { FR_MASTER_HB_END=$end FR_MASTER_HB_END_TAG=$tag; wait_clear; log "full restart: the servers of ${D[*]} run on $MASTER_HOST (its cubrid heartbeat start ended with $hrc)"; return 0; }
+        fi
+        OUT=$end
         if [ "$hrc" != 0 ]; then
           wait_clear
           fail command_failed "$MASTER_HOST: cubrid heartbeat start ended with $hrc and the servers of${missing} do not run: $(printf '%s\n' "$OUT" | grep -v '^RC ' | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)"
@@ -3547,23 +3562,32 @@ rollback_all() {
     fi
     # the undo in hand, for a rollback that is killed (the job file says what it was undoing)
     JOB[step_no]=$step JOB[step_name]="undo of $kind on $h"; job_write
-    if [ -z "${checked[$h]:-}" ] && [[ " ${lost_before} " == *" $h "* ]]; then
-      checked[$h]=1
-      if node_quiet "$h"; then
+    # the nodes checked first: this line's node, and for group_start (it stops and starts every node of the group)
+    # every node whose connection broke under a command
+    local qn=() qh qok=1 qnote=""
+    if [ "$kind" = group_start ]; then for qh in $lost_before; do qn+=("$qh"); done
+    elif [[ " ${lost_before} " == *" $h "* ]]; then qn=("$h")
+    fi
+    for qh in "${qn[@]}"; do
+      [ -z "${checked[$qh]:-}" ] || { [ -z "${dead[$qh]:-}" ] || { qok=0; qnote=${qnote:-${dead[$qh]}}; }; continue; }
+      checked[$qh]=1
+      if node_quiet "$qh"; then
         # checked: nothing from before the broken connection runs there any more
         local ln="" x en="" e2
-        for x in ${JOB[lost_nodes]:-}; do [ "$x" = "$h" ] || ln+="${ln:+ }$x"; done
+        for x in ${JOB[lost_nodes]:-}; do [ "$x" = "$qh" ] || ln+="${ln:+ }$x"; done
         IFS=';' read -ra e2 <<< "${JOB[lost_actions]:-}"
-        for x in "${e2[@]}"; do [ -n "$x" ] && [ "${x%% *}" != "$h" ] && en+="$x;"; done
+        for x in "${e2[@]}"; do [ -n "$x" ] && [ "${x%% *}" != "$qh" ] && en+="$x;"; done
         JOB[lost_nodes]=$ln; JOB[lost_actions]=$en; job_write
       else
-        blocked=1; dead[$h]="$BUSY_NOTE"
-        RB_NOTE="undoing stopped on $h: $BUSY_NOTE"
-        RB_BLOCK_NODE=$h RB_BLOCK_CMD=$BUSY_CMD RB_BLOCK_REASON=$BUSY_REASON
-        unrestored+="$h $kind ${args//$'\t'/ };"
-        if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried ($BUSY_NOTE)"; fi
-        continue
+        blocked=1; dead[$qh]="$BUSY_NOTE"; qok=0; qnote=${qnote:-$BUSY_NOTE}
+        RB_NOTE="undoing stopped on $qh: $BUSY_NOTE"
+        RB_BLOCK_NODE=$qh RB_BLOCK_CMD=$BUSY_CMD RB_BLOCK_REASON=$BUSY_REASON
       fi
+    done
+    if [ "$qok" = 0 ]; then
+      unrestored+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried ($qnote)"; fi
+      continue
     fi
     # an undo that calls fail() (group_start) does not replace the job's own failure
     local fc=$FAIL_CODE fm=$FAIL_MSG ud
@@ -4545,7 +4569,7 @@ for i in "${!S_ID[@]}"; do
     FAIL_CODE=state_write_failed
   elif [ "$CANCEL" = 1 ] && { [ "$FAIL_CODE" = cancelled ] || [ "$CANCEL_KILLED" = 1 ]; }; then
     # ended by the cancel (a start it waited for was ended there): cancelled, also when the call that ended it got no
-    # answer (left_starting <node>:unknown); the rollback stops that node first
+    # answer (left_starting <node>:unknown; start_kill put the node in lost_nodes: the rollback checks it first)
     FAIL_CODE=cancelled
   elif [ "$FAIL_CODE" = master_changed ]; then :
   elif [ "$FAIL_CODE" = master_start_stalled ]; then
