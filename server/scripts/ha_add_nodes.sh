@@ -524,7 +524,7 @@ on_node() {
 # 6 hours). A try that broke off or ran out of time goes on from what arrived (--append) while the connection is there
 # and the tries get further; three tries in a row without progress (or 10 in all) fail
 send_file() {
-  local h=$1 f=$2 dst=$3 size sum off=0 last=0 stuck=0 tries=0 mode=() lim rate a to
+  local h=$1 f=$2 dst=$3 size sum off=0 last=0 stuck=0 tries=0 mode=() lim rate a to why
   size=$(wc -c < "$f" | tr -d ' '); sum=$(sha256sum "$f" | cut -d' ' -f1)
   rate=$(( TRANSFER_MB > 0 ? TRANSFER_MB * 1048576 : 16777216 ))
   lim=$(( size / rate * 3 )); [ "$lim" -ge 21600 ] || lim=21600
@@ -533,20 +533,21 @@ send_file() {
     on_node "$h" "$lim" 1 recv "$dst" "$size" "$sum" "${mode[@]}" && return 0
     [ "$CANCEL_KILLED" = 1 ] && return 130
     [ "$CONN_LOST" = 1 ] && return 1
-    tries=$((tries + 1)) to=$TIMED_OUT
+    # the try's own reason (size or sha256 different, a write that failed, no answer): the message ends with it
+    tries=$((tries + 1)) to=$TIMED_OUT why=$(call_why)
     # what arrived, read twice: a receiver whose input was cut ends at once; one that still writes is not added to
     sleep 1
-    on_node "$h" 60 0 recv_size "$dst" || return 1
+    on_node "$h" 60 0 recv_size "$dst" || { OUT="$why; then the size check failed: $(call_why)"; return 1; }
     a=$(printf '%s\n' "$OUT" | sed -n 's/^SIZE //p'); a=${a:-0}
     sleep 2
-    on_node "$h" 60 0 recv_size "$dst" || return 1
+    on_node "$h" 60 0 recv_size "$dst" || { OUT="$why; then the size check failed: $(call_why)"; return 1; }
     off=$(printf '%s\n' "$OUT" | sed -n 's/^SIZE //p'); off=${off:-0}
     [ "$a" = "$off" ] || { OUT="the receiver on $h still writes after its try ended"; return 1; }
     if [ "$off" -gt "$last" ] && [ "$off" -lt "$size" ]; then stuck=0 last=$off
     else stuck=$((stuck + 1))
     fi
     if [ "$off" -gt 0 ] && [ "$off" -lt "$size" ]; then mode=(--append); else off=0 last=0 mode=(); fi
-    [ "$stuck" -lt 3 ] && [ "$tries" -lt 10 ] || return 1
+    [ "$stuck" -lt 3 ] && [ "$tries" -lt 10 ] || { OUT="$why (try $tries, $off of $size bytes there)"; return 1; }
     log "$h: transfer of $f continues from byte $off (the last try $([ "$to" = 1 ] && echo "ran out of its $lim s" || echo "broke off"))"
   done
 }
@@ -3255,7 +3256,7 @@ tty_csql() {
   case $role in master|single) ;; *) fl="--sysadm --write-on-standby" ;; esac
   # csql writes ./csql.err: a folder of the job's own
   TTY_CSQL_DIR="$JOB_DIR/csql"; mkdir -p "$TTY_CSQL_DIR" && chmod 700 "$TTY_CSQL_DIR"
-  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") && stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u dba -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
+  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") || { echo 'ERROR: cannot enter the job folder for csql'; exit 1; }; stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u dba -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
   coproc TTYC { SHELL=/bin/sh exec script -qec "$cmd" /dev/null 2>&1; }
   pid=$TTYC_PID
   # copies of the pipe ends: bash closes the coprocess's own when it reaps it, before the last output was read
@@ -4323,7 +4324,8 @@ rb_not_started() {
   for k in host uuid task status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
   JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
   JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
-  job_write
+  # no room for the new file: the job's own file comes back as it was (a rename needs no room), not the rollback's
+  job_write || mv -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/job" 2>/dev/null
   rm -f "$JOB_DIR/job.before_rollback"
   [ -s "$JOB_DIR/inflight.before_rollback" ] && mv -f "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/inflight"
   close_masters
@@ -4340,6 +4342,13 @@ finish() {   # finish <status>
   case $1 in fail|cancelled)
     if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
       hold_lock "changes were made and not undone"
+    fi
+    # nothing to undo: the lock goes, so the general advice (roll back, the lock is kept) is replaced
+    if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && [ "${JOB[error_action]:-}" = "$(action_for "${JOB[error]:-}")" ]; then
+      case ${JOB[error]:-} in
+        cancelled) JOB[error_action]="Cancelled before anything was changed: there is nothing to roll back, and the HA lock is released" ;;
+        state_write_failed) JOB[error_action]="Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then run again (nothing was changed, and the HA lock is released)" ;;
+      esac
     fi ;;
   rollback_failed)
     { [ -n "${JOB[unrestored]:-}" ] || group_down || [ "${JOB[error]:-}" = rollback_incomplete ]; } && [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback did not finish" ;;
@@ -4362,7 +4371,9 @@ finish() {   # finish <status>
   # the locks first, the final state last: a status call that sees the job ended ends its ssh connections, and the
   # group lock lines on the other nodes would stay. The end is decided before (ending): killed in between, the job
   # is seen with that end (ha_watch.sh, the manager, job_state), not as interrupted
-  JOB[ending]=$1; job_write
+  # no room for a new file: the line is added to the one there (a few bytes, usually in its last block), so the job
+  # is not taken as killed (interrupted) after it ended
+  JOB[ending]=$1; job_write || { printf 'ending=%s\n' "$1" >> "$JOB_DIR/job"; } 2>/dev/null || log "the end ($1) could not be written to the job file"
   if [ "$1" = rollback_blocked ] || [ "${JOB[lock_held]:-}" = yes ]; then lock_edit lock_block_fn
   else
     # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
