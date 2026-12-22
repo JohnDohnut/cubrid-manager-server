@@ -2998,7 +2998,9 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
 }
 
 /*
- * ha_task plan | run (job=add_nodes) | rollback | cleanup:
+ * ha_task plan | run (job=add_nodes or restart) | rollback | cleanup:
+ * job=restart: existing_nodes[] (every other node of this server's HA lists), confirm_full_restart (run), auto_rollback,
+ *	     repl_verify_sec, clear_stale_locks, take_over_lost_owner; the keys of node adding are refused (usage)
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
  *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no),
@@ -3051,10 +3053,35 @@ ext_ha_task (Json::Value &request, Json::Value &response)
   if (action == "plan" || action == "run")
     {
       string job = req_str (request, "job");
-      if (job != "add_nodes")
+      if (job != "add_nodes" && job != "restart")
 	{
 	  response["error"] = "usage";
-	  return fail_resp (response, "invalid or missing job (add_nodes)");
+	  return fail_resp (response, "invalid or missing job (add_nodes or restart)");
+	}
+      if (job == "restart")
+	{
+	  /* the restart of a running group takes its nodes from this server's HA lists and changes no file: the keys
+	     of node adding are refused, not ignored. An empty value counts as not given; keys this task does not know
+	     are ignored as for every task */
+	  const char *not_for_restart[] = { "new_nodes", "master_host", "db_names", "db_name", "master_active_idle_sec",
+	    "plan_uuid", "changed_keys", "restart_later", "confirm_node_restart", "confirm_master_restart",
+	    "confirm_other_db_restart", "confirm_new_node_db_restart", "confirm_old_records_removal", "dba_passwords",
+	    "db_accounts", "name_resolution", "hosts_entries", "start_ha", "service_heartbeat", "transfer_limit_mb_per_sec",
+	    "repl_log_home", "backup_path", "remote_backup_path", "ha_group", "ha_port_id", "rollback_convert"
+	  };
+	  for (const char *k : not_for_restart)
+	    {
+	      if (!request.isMember (k))
+		{
+		  continue;	/* request[k] on a missing key would add it (as null) */
+		}
+	      const Json::Value &v = request[k];
+	      if (!v.isNull () && !(v.isArray () && v.empty ()) && !(v.isString () && v.asString ().empty ()))
+		{
+		  response["error"] = "usage";
+		  return fail_resp (response, string ("invalid ") + k + " (not used by job restart)");
+		}
+	    }
 	}
       return ha_job (request, response, job);
     }
@@ -3402,7 +3429,7 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
     }
   /* rows 25, 29, 39: a yes/no key with any other value is refused, not taken as "no" (or as its default) */
   {
-    const char *yes_no[] = { "confirm_node_restart", "confirm_master_restart", "confirm_other_db_restart",
+    const char *yes_no[] = { "confirm_master_restart", "confirm_other_db_restart",
       "confirm_new_node_db_restart", "confirm_full_restart", "restart_later", "confirm_old_records_removal",
       "clear_stale_locks", "take_over_lost_owner", "rollback_convert", "start_ha", "overwrite_changed",
       "confirm_abandon_unchecked"
@@ -3473,9 +3500,17 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
   vector<string> args;
   if (action == "plan" || action == "run")
     {
-      if (news.empty ())
+      if (job_kind == "add_nodes" && news.empty ())
 	{
 	  return give_up ("invalid or missing new_nodes (at least one)");
+	}
+      if (job_kind == "restart")
+	{
+	  if (olds.empty ())
+	    {
+	      return give_up ("invalid or missing existing_nodes (the other nodes of the HA group)");
+	    }
+	  args.insert (args.end (), { "--mode", "restart" });
 	}
       uuid = new_uuid ();
       dir = jobs_root () + "/" + uuid;
@@ -4495,9 +4530,6 @@ ha_status (Json::Value &request, Json::Value &response)
      stale), and the backup files ("host:path;", remove by hand) */
   response["lock_release_failed"] = job["lock_release_failed"];
   response["backup_left"] = job["backup_left"];
-  /* a node adding job that could not keep a node's copies of its setting files (the next settings apply may list
-     changes there that were made by this job) */
-  response["apply_mark_failed"] = job["apply_mark_failed"];
   /* files the job changed that were changed again after it ("host:path ..."; a rollback refused them, or with
      overwrite_changed kept them first as changed_kept "host:<path>.changed.<tag> ...") */
   response["changed_files"] = job["changed_files"];
@@ -4507,12 +4539,9 @@ ha_status (Json::Value &request, Json::Value &response)
      that did not get through between the nodes ("<from> -> <to> <proto> <port> (...); ..."), and a port test listener
      that could not be stopped */
   response["self_started"] = job["self_started"];
-  /* M07: a cancel that came when only tidying was left (not taken); row 272: a settings apply with nothing to restart
-     (only the copies of the applied settings were kept); row 282: how the judgment differed from the plan; M03: nodes
-     where what runs besides HA changed since the plan */
+  /* M07: a cancel that came when only tidying was left (not taken); M03: nodes where what runs besides HA changed
+     since the plan */
   response["cancel_ignored"] = job["cancel_ignored"];
-  response["apply_none"] = job["apply_none"];
-  response["plan_changed"] = job["plan_changed"];
   response["fr_changed"] = job["fr_changed"];
   response["sa_utilities"] = job["sa_utilities"];	/* M11: the stand-alone utilities that refused the job */
   /* master_start_stalled: the node that became master or to-be-master while the old master waited ("<host> <state>

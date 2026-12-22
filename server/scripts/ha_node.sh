@@ -758,132 +758,6 @@ node_repl_info() {
   return 0
 }
 
-# ---- applying changed HA settings to a running group (ha_task.sh --mode apply)
-
-# apply_probe [<db>...] : the settings in the files and what the running processes use, to find what changed
-#   FILE_HA <key>=<value>     cubrid_ha.conf [common]           FILE_UUH= / FILE_HAMODE=   cubrid.conf [common]
-#   MTIME <file> <epoch>      the three files                  MARK <file> <epoch>         their mtime at the last apply
-#   MASTER_START=<epoch>      when cub_master started (0: not running)
-#   RUN_NODE <host> <priority> <state>   the running cub_master's node list (hb status)
-#   RUN_PING <host>           its ping hosts (cub_commdb -p, as heartbeat status -v)
-#   RUN_COPY <db> <host> <mode> <path> / RUN_APPLY <db> <path> <mem>   the replication processes' command lines
-#   RUN_SRV <db> <key>=<value>  the running server's value (paramdump) of ha_copy_log_timeout and use_user_hosts
-apply_mark_file() { printf '%s' "$CUBRID/var/ha_apply_config.applied"; }
-# the copies of the setting files as last applied (apply_mark: after an apply and after a node adding job)
-APPLY_SAVED_FILES="cubrid_ha.conf cubrid.conf cubrid_hosts.conf"
-apply_saved_dir() { printf '%s' "$CUBRID/var/ha_apply_config"; }
-# conf_flat <file>: "<section><TAB><key><TAB><value>" per key as the engine reads it (sections and keys lower case,
-# the last line of a key wins, comments and empty lines skipped; keys before any section count as [common])
-conf_flat() {
-  awk '{ t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[.*\]$/ { cur=tolower(substr(t, 2, length(t) - 2)); next }
-    t ~ /^[#;]/ || t == "" { next }
-    { i=index(t, "="); if (i == 0) next; k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k); v=substr(t, i+1); gsub(/^[ \t]+/, "", v)
-      s=(cur == "" ? "common" : cur); id=s "\t" tolower(k); if (!(id in val)) ord[n++]=id; val[id]=v }
-    END { for (j=0; j<n; j++) print ord[j] "\t" val[ord[j]] }' "$1" 2>/dev/null
-}
-# hosts_flat <file>: the lines of cubrid_hosts.conf without comments, spaces made single
-hosts_flat() { sed -e 's/#.*//' -e 's/[[:space:]]\{1,\}/ /g' -e 's/^ //' -e 's/ $//' "$1" 2>/dev/null | grep -v '^$'; }
-# apply_saved_diff: per file, "SAVED_NONE <file>" (no copy yet), or a "SAVED_KEY<TAB><file><TAB><section><TAB><key>
-# <TAB><copy value><TAB><file value>" line per key that differs from the copy (cubrid_hosts.conf: key "*")
-apply_saved_diff() {
-  local f d
-  d=$(apply_saved_dir)
-  for f in $APPLY_SAVED_FILES; do
-    if [ ! -f "$d/$f" ]; then echo "SAVED_NONE $f"; continue; fi
-    if [ "$f" = cubrid_hosts.conf ]; then
-      [ "$(hosts_flat "$d/$f")" = "$(hosts_flat "$CUBRID/conf/$f")" ] || printf 'SAVED_KEY\t%s\tcommon\t*\t\t\n' "$f"
-      continue
-    fi
-    awk -F'\t' -v f="$f" 'FNR == NR { old[$1 FS $2]=$3; seen[$1 FS $2]=1; next }
-      { id=$1 FS $2; if (!(id in seen) || old[id] != $3) print "SAVED_KEY" FS f FS $1 FS $2 FS old[id] FS $3; delete seen[id] }
-      END { for (id in seen) print "SAVED_KEY" FS f FS id FS old[id] FS "" }' \
-      <(conf_flat "$d/$f") <(conf_flat "$CUBRID/conf/$f")
-  done
-}
-
-node_apply_probe() {
-  local f p c db k v
-  awk '{ t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) } t ~ /^\[/ { cur=t; next } t ~ /^#/ || t == "" { next }
-    cur == "[common]" { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k); v=substr(t, i+1); gsub(/^[ \t]+/, "", v); print "FILE_HA " tolower(k) "=" v } }' \
-    "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null
-  echo "FILE_UUH=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" use_user_hosts)"
-  echo "FILE_HAMODE=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)"
-  for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do
-    echo "MTIME $f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"
-  done
-  [ -f "$(apply_mark_file)" ] && sed 's/^/MARK /' "$(apply_mark_file)"
-  apply_saved_diff
-  p=""
-  for f in /proc/[0-9]*; do
-    [ -O "$f" ] || continue
-    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
-    case " $c" in " cub_master "*|*"/cub_master "*) p=${f#/proc/}; break ;; esac
-  done
-  if [ -n "$p" ]; then echo "MASTER_START=$(stat -c %Y "/proc/$p" 2>/dev/null || echo 0)"; else echo "MASTER_START=0"; fi
-  # the running lists come from cub_master: when it runs and does not answer, the job must not compare with nothing
-  local hs hrc
-  hs=$(timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>/dev/null); hrc=$?
-  [ -n "$p" ] && [ $hrc = 124 ] && echo "PROBE_FAILED cubrid heartbeat status did not answer in 30 s"
-  printf '%s\n' "$hs" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority \([0-9]*\), state \([a-z_-]*\)).*/RUN_NODE \1 \2 \3/p'
-  # 11.4: " HA-Ping Host Info (PING check enabled)" then "   <host>  <result>"; develop: a table with a "hostname" head
-  # and rules of = and -; TCP ping hosts: "<host> <port> <result>"
-  # RUN_PING: ICMP ping hosts only. The TCP list ("HA TCP Ping Host Info", 11.4 "HA-Ping Host/Port Info (TCP PING
-  # check ...)") is not read: its line form differs
-  # between versions, so ha_tcp_ping_hosts is found only from the editor's keys or the file's time
-  hs=$(timeout 30 cub_commdb -p </dev/null 2>/dev/null); hrc=$?
-  [ -n "$p" ] && [ $hrc != 0 ] && echo "PROBE_FAILED cub_commdb -p (the ping hosts of cub_master) ended with $hrc"
-  printf '%s\n' "$hs" | awk '/Ping Host/ && /TCP/ { on=0; tcp=1; next } /Ping Host/ { on=1; next }
-    on && NF >= 2 && $1 != "hostname" && $1 !~ /^[-=*]/ { print "RUN_PING " $1 } END { if (tcp) print "RUN_TCP_PING_LISTED" }'
-  for f in /proc/[0-9]*; do
-    [ -O "$f" ] || continue
-    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
-    case " $c" in
-      *" copylogdb "*) printf '%s\n' "$c" | awk '{ for (i=1; i<=NF; i++) { if ($i == "-L") p=$(i+1); else if ($i == "-m") m=$(i+1); else if ($i ~ /@/) d=$i } split(d, a, "@"); print "RUN_COPY " a[1] " " a[2] " " m " " p }' ;;
-      *" applylogdb "*) printf '%s\n' "$c" | awk '{ for (i=1; i<=NF; i++) { if ($i == "-L") p=$(i+1); else if ($i ~ /^--max-mem-size=/) { m=$i; sub(/^--max-mem-size=/, "", m) } else if ($i ~ /@/) d=$i } split(d, a, "@"); print "RUN_APPLY " a[1] " " p " " m }' ;;
-    esac
-  done
-  # the servers that run (paramdump of one that does not run fails, and there is nothing to compare then)
-  local up pd prc
-  up=" $(running_servers) " || echo "PROBE_FAILED${up% }"
-  for db in "$@"; do
-    pd=$(timeout 30 "${EN[@]}" cubrid paramdump "$db@localhost" </dev/null 2>/dev/null); prc=$?
-    [ $prc != 0 ] && [[ $up == *" $db "* ]] && echo "PROBE_FAILED cubrid paramdump $db ended with $prc while the server runs"
-    printf '%s\n' "$pd" | awk -v db="$db" -F= '
-      /[Ss]erver/ && /aram/ { srv=1 }
-      srv && ($1 == "ha_copy_log_timeout" || $1 == "use_user_hosts") { print "RUN_SRV " db " " $1 "=" $2 }'
-  done
-  return 0
-}
-# apply_mark : remember the files as applied: their mtime, and a copy of each (the next probe compares the files with
-# the copies key by key; a file that is missing is kept as an empty copy)
-node_apply_mark() {
-  local f d
-  d=$(apply_saved_dir)
-  mkdir -p "$CUBRID/var" "$d" || return 1
-  # M14: every new copy is written first, then all are renamed: a failure leaves the old copies and mark as they were
-  for f in $APPLY_SAVED_FILES; do
-    if [ -f "$CUBRID/conf/$f" ]; then cp -p "$CUBRID/conf/$f" "$d/$f.tmp" || { rm -f "$d"/*.tmp; return 1; }
-    else : > "$d/$f.tmp" || { rm -f "$d"/*.tmp; return 1; }
-    fi
-  done
-  for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do echo "$f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"; done > "$(apply_mark_file).tmp" \
-    || { rm -f "$d"/*.tmp "$(apply_mark_file).tmp"; return 1; }
-  for f in $APPLY_SAVED_FILES; do mv -f "$d/$f.tmp" "$d/$f" || return 1; done
-  mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)" || return 1
-  echo "MARKED $d"
-}
-# hb_restart : heartbeat stop, then heartbeat start (cub_master keeps running): the databases and replication processes
-# of the node start again with the files' values
-node_hb_restart() {
-  local on
-  hb_on; on=$?
-  # unknown: no restart on a guess (a start while the old processes still run would fail half way)
-  [ $on = 2 ] && { echo "heartbeat status did not answer in 30 s: the state of heartbeat is unknown"; return 1; }
-  if [ $on = 0 ]; then node_detached cubrid heartbeat stop || return 1; fi
-  node_ha_start
-}
-
 # repl_scan <db> <copy folder> <first page> <last page> : the log records of those pages of the copied log
 # (cubrid applyinfo -L -p: one "offset:NNNN (tid:.. ... type:T)" line per record that starts on the page,
 # log_applier.c), as "REC <page> <offset> <type>"; "SCAN_FAILED <page>" when a page could not be read
@@ -950,7 +824,7 @@ node_busy() {
     ha_start|ha_stop|reload|reload_ensure|repl|repl_stop_ensure) pat=("cubrid heartbeat " "") ;;
     server_start|server_ensure|server_stop|server_stop_ensure) pat=("cubrid server " "") ;;
     master_down|master_start) pat=("cub_commdb" "") ;;
-    down|ha_start_bg|up_rest|hb_restart) pat=("cubrid " "") ;;
+    down|ha_start_bg|up_rest) pat=("cubrid " "") ;;
     *) return 0 ;;
   esac
   for f in /proc/[0-9]*/cmdline; do
@@ -1330,8 +1204,6 @@ allowed() {
     repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
     repl_info) [ $# -eq 3 ] && names_ok "$1" "$2" && paths_ok "$3" ;;
     repl_scan) [ $# -eq 4 ] && names_ok "$1" && paths_ok "$2" && [[ $3 =~ ^[0-9]{1,15}$ && $4 =~ ^[0-9]{1,15}$ ]] ;;
-    apply_probe) names_ok "$@" ;;
-    apply_mark|hb_restart) [ $# -eq 0 ] ;;
     busy) [[ $1 =~ ^[a-z_]+$ ]] ;;
     conf_edit) [[ $1 == "$CUBRID/conf/cubrid.conf" || $1 == "$CUBRID/conf/cubrid_ha.conf" ]] && tag_ok "$2" && { shift 2; entries_ok "$@"; } ;;
     dbtxt_put) tag_ok "$1" && names_ok "$2" && paths_ok "$3" "$5" && [[ $4 =~ ^[A-Za-z0-9._:-]+$ ]] && { [ -z "${6:-}" ] || { [[ $6 == file:* ]] && valid_path "${6#file:}"; }; } ;;
@@ -1378,9 +1250,6 @@ node_dispatch() {
     mode) node_mode "$@" ;;
     repl_info) node_repl_info "$@" ;;
     repl_scan) node_repl_scan "$@" ;;
-    apply_probe) node_apply_probe "$@" ;;
-    apply_mark) node_apply_mark ;;
-    hb_restart) node_hb_restart ;;
     conf_edit) node_conf_edit "$@" ;;
     dbtxt_put) node_dbtxt_put "$@" ;;
     dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;
