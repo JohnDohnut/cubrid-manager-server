@@ -1093,6 +1093,11 @@ node_keep_old() {
   done
 }
 
+node_mkdir() {   # mkdir <path>... : the folders made here are journaled (their rmdir_empty does not depend on the conf)
+  local p
+  for p in "$@"; do [ -d "$p" ] || { mkdir -p "$p" && journal_add "$p"; } || return 1; done
+}
+
 node_move_back() {   # node move_back <path> <moved path>
   [ -e "$2" ] || { echo "nothing at $2"; return 0; }
   if [ -e "$1" ]; then rm -rf "$1" || return 1; fi
@@ -1201,7 +1206,8 @@ node_restore() {   # restore <db> <backup dir> <master> <source state>
 node_first_copylog() {   # first_copylog <db> <master> : into <copy base>/<db>_<master>
   local dir
   dir="$(copy_base)/${1}_$2"
-  mkdir -p "$dir" || return 1
+  # journaled when made here: its undo (remove) stays allowed after cubrid_ha.conf is put back (a second rollback)
+  [ -d "$dir" ] || { mkdir -p "$dir" && journal_add "$dir"; } || return 1
   echo "DIR $dir"
   "${EN[@]}" cub_admin copylogdb -L "$dir" -m async --start-page-id=-1 "$1@$2" 2>&1 </dev/null
 }
@@ -1348,7 +1354,7 @@ allowed() {
       [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
     job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
     clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
-    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1" || in_journal "$1"; } ;;
+    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { [ ! -e "$2" ] || is_d_path "$1" || is_copy_dir "$1" || in_journal "$1"; } ;;
     rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1" || in_journal "$1"; } ;;
     keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
     restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
@@ -1415,7 +1421,7 @@ node_dispatch() {
     glock) node_glock "$@" ;;
     job_state) node_job_state "$@" ;;
     rmdir_empty) rmdir "$1" 2>/dev/null; true ;;
-    mkdir) mkdir -p "$@" ;;
+    mkdir) node_mkdir "$@" ;;
     restore) node_restore "$@" ;;
     backup) node_backup "$@" ;;
     recv_size) node_recv_size "$@" ;;
