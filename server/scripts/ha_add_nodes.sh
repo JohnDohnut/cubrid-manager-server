@@ -3693,8 +3693,9 @@ rollback_all() {
   mapfile -t lines < <(grep '^U' "$UNDO")
   # The rollback puts each file back once, with the copy taken before the job's first change to it (later changes of
   # the same file are covered by it), and runs the other undo actions in fixed phases, not one line after another
-  # backwards: STOP what the job started (HA, replication, databases), FILES back, CLEAN what it made or moved on disk,
-  # START again (the HA group from the old master, a reload, the databases that ran before). Within a phase the lines
+  # backwards: STOP what the job started (HA, replication, databases), CLEAN what it made or moved on disk while the
+  # job's files are still in place (the node checks a folder against them, e.g. the copy-log base in cubrid_ha.conf),
+  # FILES back, START again (the HA group from the old master, a reload, the databases that ran before). Within a phase the lines
   # keep the backwards order they were recorded in (a folder before its parent, the restored database before the old
   # one moves back). The loop below runs "lines" from the end, so the phase order is built and then reversed.
   local -A SUP=() SUPSTEP=() firstf=()
@@ -3709,7 +3710,7 @@ rollback_all() {
     key="$fh|${fargs%%$'\t'*}"
     if [ -z "${firstf[$key]:-}" ]; then firstf[$key]=$fn; else SUP[${firstf[$key]}]+=" $fn"; SUPSTEP[$fn]=$fstep; fi
   done
-  for ph in STOP FILES CLEAN START; do
+  for ph in STOP CLEAN FILES START; do
     for (( j=${#lines[@]}-1; j>=0; j-- )); do
       IFS=$'\t' read -r _ fn fstep fh fkind fargs <<< "${lines[$j]}"
       [ "$(rb_phase "$fkind")" = "$ph" ] || continue
