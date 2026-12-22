@@ -19,7 +19,7 @@
 /*
  * cm_ha_add_nodes.cpp - the manager side of adding HA nodes: thin on purpose.
  *
- * The work is done by $CUBRID/share/cms/ha_add_nodes.sh. The manager
+ * The work is done by $CUBRID/share/cms/ha_task.sh. The manager
  *   - checks the shape of the request (names, paths, ports),
  *   - checks that the scripts are the files of this build (sha256) and that nobody else can write them,
  *   - takes the job lock and makes the job folder $CUBRID/tmp/ha_add_nodes/<uuid>,
@@ -284,7 +284,7 @@ namespace
 
   string script_path ()
   {
-    return cubrid_dir () + "/share/cms/ha_add_nodes.sh";
+    return cubrid_dir () + "/share/cms/ha_task.sh";
   }
 
   string watch_path ()
@@ -770,7 +770,7 @@ namespace
 	  {
 	    if (pwrite (fd, prev.data (), prev.size (), 0) != (ssize_t) prev.size ())
 	      {
-		LOG_WARN ("ha_add_nodes: cannot write back the lock line of job %s in %s: %s", uuid.c_str (), path.c_str (),
+		LOG_WARN ("ha_task: cannot write back the lock line of job %s in %s: %s", uuid.c_str (), path.c_str (),
 			  strerror (errno));
 	      }
 	  }
@@ -1459,7 +1459,7 @@ namespace
     if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
       {
 	/* the answer still has the end; the file keeps "running" and the next call settles it again */
-	LOG_WARN ("ha_add_nodes: cannot write the end (%s) of %s: %s", job["ending"].c_str (), dir.c_str (), strerror (errno));
+	LOG_WARN ("ha_task: cannot write the end (%s) of %s: %s", job["ending"].c_str (), dir.c_str (), strerror (errno));
 	unlink ((dir + "/job.tmp.status").c_str ());
       }
   }
@@ -1539,7 +1539,7 @@ namespace
       { "node_tool_missing", "Install the missing tool on the node (sha256sum is in coreutils), then try again." },
       { "remote_shell_failed", "Check the account's login shell on the node (a password that expired, or a shell that does not run commands), then try again." },
       { "job_dir_no_room", "Free room on the disk of $CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), then try again." },
-      { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
+      { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <job> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
       { "lock_owner_unreachable", "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty $CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid." },
       { "stale_group_lock", "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over." },
       { "interrupted", "Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node." },
@@ -2242,7 +2242,7 @@ namespace
 	    /* without its owner the sweep would take the folder of a running job for a left one */
 	    if (!write_file (d + "/owner", owner + "\n", 0600))
 	      {
-		LOG_WARN ("ha_add_nodes: cannot write %s/owner: %s", d.c_str (), strerror (errno));
+		LOG_WARN ("ha_task: cannot write %s/owner: %s", d.c_str (), strerror (errno));
 		rmdir (d.c_str ());
 		return "";
 	      }
@@ -2274,7 +2274,7 @@ namespace
 	  {
 	    return true;
 	  }
-	LOG_WARN ("ha_add_nodes: cannot open %s to end its ssh connections: %s", d.c_str (), strerror (errno));
+	LOG_WARN ("ha_task: cannot open %s to end its ssh connections: %s", d.c_str (), strerror (errno));
 	return false;
       }
     struct dirent *e;
@@ -2293,13 +2293,13 @@ namespace
 	  }
 	if (unlink (p.c_str ()) != 0 && errno != ENOENT)
 	  {
-	    LOG_WARN ("ha_add_nodes: cannot remove %s: %s", p.c_str (), strerror (errno));
+	    LOG_WARN ("ha_task: cannot remove %s: %s", p.c_str (), strerror (errno));
 	  }
       }
     closedir (dp);
     if (rmdir (d.c_str ()) != 0 && errno != ENOENT)
       {
-	LOG_WARN ("ha_add_nodes: cannot remove %s: %s", d.c_str (), strerror (errno));
+	LOG_WARN ("ha_task: cannot remove %s: %s", d.c_str (), strerror (errno));
 	return false;
       }
     return true;
@@ -2395,10 +2395,10 @@ namespace
 		continue;
 	      }
 	  }
-	LOG_INFO ("ha_add_nodes: ending the ssh connections left in %s (of %s)", d.c_str (), owner.c_str ());
+	LOG_INFO ("ha_task: ending the ssh connections left in %s (of %s)", d.c_str (), owner.c_str ());
 	if (!remove_control_dir (t, d))
 	  {
-	    LOG_WARN ("ha_add_nodes: %s is left (see the lines above)", d.c_str ());
+	    LOG_WARN ("ha_task: %s is left (see the lines above)", d.c_str ());
 	  }
       }
   }
@@ -2537,7 +2537,7 @@ namespace
 	  {
 	    bad = &r;
 	  }
-	LOG_INFO ("ha_add_nodes: login %s port %s user %s: %s %s", r.host.c_str (), r.port.c_str (), r.user.c_str (),
+	LOG_INFO ("ha_task: login %s port %s user %s: %s %s", r.host.c_str (), r.port.c_str (), r.user.c_str (),
 		  r.code.c_str (), r.message.c_str ());
       }
     if (bad == NULL && !write_file (s->cfg, run_ssh_config (s->nodes), 0600))
@@ -2587,7 +2587,7 @@ namespace
 	  {
 	    return true;
 	  }
-	LOG_WARN ("ha_add_nodes: cannot open %s to remove it: %s", dir.c_str (), strerror (errno));
+	LOG_WARN ("ha_task: cannot open %s to remove it: %s", dir.c_str (), strerror (errno));
 	return false;
       }
     struct dirent *e;
@@ -2596,13 +2596,13 @@ namespace
 	string name = e->d_name;
 	if (name != "." && name != ".." && unlink ((dir + "/" + name).c_str ()) != 0 && errno != ENOENT)
 	  {
-	    LOG_WARN ("ha_add_nodes: cannot remove %s/%s: %s", dir.c_str (), name.c_str (), strerror (errno));
+	    LOG_WARN ("ha_task: cannot remove %s/%s: %s", dir.c_str (), name.c_str (), strerror (errno));
 	  }
       }
     closedir (dp);
     if (rmdir (dir.c_str ()) != 0 && errno != ENOENT)
       {
-	LOG_WARN ("ha_add_nodes: cannot remove %s: %s", dir.c_str (), strerror (errno));
+	LOG_WARN ("ha_task: cannot remove %s: %s", dir.c_str (), strerror (errno));
 	return false;
       }
     return true;
@@ -2866,8 +2866,8 @@ echo "CHECK_DONE=yes"
  * response: result ("ok", "hostkey_unknown" or an error code), message, action (what the user can do),
  *	     hostkey_type, hostkey_sha256, hostkeys[], and after a login what the node has (remote_*)
  */
-int
-ext_ha_check_ssh (Json::Value &request, Json::Value &response)
+static int
+ha_check_ssh (Json::Value &request, Json::Value &response)
 {
   string pw;
   if (request["os_password"].isString ())
@@ -2998,7 +2998,7 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
 }
 
 /*
- * ha_add_nodes: action plan | run | rollback | cleanup
+ * ha_task plan | run (job=add_nodes) | rollback | cleanup:
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
  *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no),
@@ -3009,42 +3009,36 @@ ext_ha_check_ssh (Json::Value &request, Json::Value &response)
  * rollback/cleanup: uuid of the earlier job + the nodes' passwords (new_nodes / existing_nodes as before)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
- *
- * ha_apply_config: the same jobs (status, cancel, rollback as for ha_add_nodes), for settings changed on a running HA
- * group without a new node: plan/run take existing_nodes[], changed_keys[] ({host, file, key}: what the editor
- * changed), confirm_node_restart / confirm_full_restart / restart_later (yes), master_active_idle_sec,
- * repl_verify_sec, auto_rollback. The script finds what else changed and how to apply each (--mode apply).
  */
-static int ha_job (Json::Value &request, Json::Value &response, bool apply);
+static int ha_job (Json::Value &request, Json::Value &response, const string &job);
 static int ha_jobs (Json::Value &response);
 static int ha_force_unlock (Json::Value &request, Json::Value &response);
+static int ha_status (Json::Value &request, Json::Value &response);
+static int ha_cancel (Json::Value &request, Json::Value &response);
 
+/*
+ * ha_task: the one task of HA jobs, by action:
+ *   check_ssh                    a node's host key and login (ha_check_ssh above)
+ *   plan, run                    job=add_nodes|restart (required)
+ *   status, cancel, rollback, cleanup, force_unlock
+ *                                uuid: the job is the one written in its folder (no job key)
+ *   jobs                         this host's jobs and locks
+ */
 int
-ext_ha_add_nodes (Json::Value &request, Json::Value &response)
+ext_ha_task (Json::Value &request, Json::Value &response)
 {
-  if (req_str (request, "action") == "jobs")
-    {
-      return ha_jobs (response);
-    }
-  if (req_str (request, "action") == "force_unlock")
-    {
-      return ha_force_unlock (request, response);
-    }
-  return ha_job (request, response, false);
-}
-
-int
-ext_ha_apply_config (Json::Value &request, Json::Value &response)
-{
-  /* the screen asks the same task for its job's state (uuid, offset) and to cancel it */
   string action = req_str (request, "action");
+  if (action == "check_ssh")
+    {
+      return ha_check_ssh (request, response);
+    }
   if (action == "status")
     {
-      return ext_ha_add_nodes_status (request, response);
+      return ha_status (request, response);
     }
   if (action == "cancel")
     {
-      return ext_ha_add_nodes_cancel (request, response);
+      return ha_cancel (request, response);
     }
   if (action == "jobs")
     {
@@ -3054,7 +3048,22 @@ ext_ha_apply_config (Json::Value &request, Json::Value &response)
     {
       return ha_force_unlock (request, response);
     }
-  return ha_job (request, response, true);
+  if (action == "plan" || action == "run")
+    {
+      string job = req_str (request, "job");
+      if (job != "add_nodes")
+	{
+	  response["error"] = "usage";
+	  return fail_resp (response, "invalid or missing job (add_nodes)");
+	}
+      return ha_job (request, response, job);
+    }
+  if (action == "rollback" || action == "cleanup")
+    {
+      return ha_job (request, response, "");
+    }
+  response["error"] = "usage";
+  return fail_resp (response, "invalid action (check_ssh, plan, run, status, jobs, cancel, rollback, cleanup or force_unlock)");
 }
 
 /*
@@ -3080,7 +3089,8 @@ ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
       gethostname (h, sizeof (h) - 1);
       info->owner = u;
       info->host = h;
-      info->task = w == "starting" ? lt : job["task"].empty () ? string ("ha_add_nodes") : job["task"];
+      info->task = "ha_task";
+      info->job = w == "starting" ? lt : job["job"];
       info->since = w == "starting" ? a : job["started_at"];
       info->local = true;
       info->why = why;
@@ -3096,10 +3106,11 @@ ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
     }
   info->owner = gu;
   info->host = gh;
-  info->task = gt;
+  info->task = "ha_task";
+  info->job = gt;
   info->since = ge;
   info->local = false;
-  info->why = "this node's HA group lock has a line of job " + gu + " (" + gt + ", run from " + gh + ")";
+  info->why = "this node's HA group lock has a line of job " + gu + " (ha_task " + gt + ", run from " + gh + ")";
   return true;
 }
 
@@ -3110,12 +3121,12 @@ ha_job_lock_note (const ha_job_lock_info &info)
 	     "it stopped without finishing. ";
   if (info.local)
     {
-      return n + "If the job cannot be rolled back, remove its lock first with force_unlock (ha_add_nodes "
+      return n + "If the job cannot be rolled back, remove its lock first with force_unlock (ha_task "
 	     "action=force_unlock uuid=" + info.owner + " confirm=yes on this host, or Force unlock in the web manager); "
 	     "then start HA and try again.";
     }
   return n + "If that job has ended and only its line is left on this node, remove the line with force_unlock of that "
-	 "job on this node (ha_add_nodes action=force_unlock uuid=" + info.owner + " confirm=yes, or Force unlock in the "
+	 "job on this node (ha_task action=force_unlock uuid=" + info.owner + " confirm=yes, or Force unlock in the "
 	 "web manager), or empty $CUBRID/tmp/ha_add_nodes/group_lock here after making sure that job no longer runs; "
 	 "then try again.";
 }
@@ -3310,7 +3321,8 @@ ha_jobs (Json::Value &response)
 	}
       Json::Value j;
       j["uuid"] = u;
-      j["task"] = job["task"].empty () ? string ("ha_add_nodes") : job["task"];
+      j["task"] = "ha_task";
+      j["job"] = job["job"];
       j["action"] = job["action"];
       j["job_status"] = st;
       j["error"] = job["error"];
@@ -3339,7 +3351,8 @@ ha_jobs (Json::Value &response)
     {
       g["host"] = gh;
       g["uuid"] = gu;
-      g["task"] = gt;
+      g["task"] = "ha_task";
+      g["job"] = gt;
       g["since"] = atoi (ge.c_str ());
     }
   response["group_lock"] = g;
@@ -3348,9 +3361,10 @@ ha_jobs (Json::Value &response)
 }
 
 static int
-ha_job (Json::Value &request, Json::Value &response, bool apply)
+ha_job (Json::Value &request, Json::Value &response, const string &job_in)
 {
   string action = req_str (request, "action");
+  string job_kind = job_in;	/* add_nodes | restart; a rollback or cleanup takes the one of its job (below) */
   vector<node_in> news, olds;
   string bad, why;
   int script_fd = -1, watch_fd = -1;
@@ -3409,9 +3423,9 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     {
       return give_up ("CUBRID is not set for the manager, or its path has characters this feature does not support");
     }
-  /* the scripts of this build only; ha_add_nodes.sh and ha_watch.sh stay open and are run through these
+  /* the scripts of this build only; ha_task.sh and ha_watch.sh stay open and are run through these
      descriptors (C4), so what was checked is what runs */
-  string sc = check_script (script_path (), HA_ADD_NODES_SHA256, &script_fd, &why);
+  string sc = check_script (script_path (), HA_TASK_SHA256, &script_fd, &why);
   if (sc.empty ())
     {
       sc = check_script (watch_path (), HA_WATCH_SHA256, &watch_fd, &why);
@@ -3459,68 +3473,9 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
   vector<string> args;
   if (action == "plan" || action == "run")
     {
-      if (apply && !news.empty ())
-	{
-	  return give_up ("invalid new_nodes (ha_apply_config adds no node)");
-	}
-      if (!apply && news.empty ())
+      if (news.empty ())
 	{
 	  return give_up ("invalid or missing new_nodes (at least one)");
-	}
-      if (apply)
-	{
-	  args.insert (args.end (), { "--mode", "apply" });
-	  /* row 282: a run held to the plan the user saw (refused as plan_changed when its judgment differs) */
-	  string pu = req_str (request, "plan_uuid");
-	  if (!pu.empty ())
-	    {
-	      if (!valid_uuid (pu) || action != "run")
-		{
-		  return give_up ("invalid plan_uuid (the uuid of a plan, with action run)");
-		}
-	      args.insert (args.end (), { "--plan-uuid", pu });
-	    }
-	  const Json::Value &ck = request["changed_keys"];
-	  if (!ck.isNull () && !ck.isArray ())
-	    {
-	      return give_up ("invalid changed_keys (an array of {host, file, key})");
-	    }
-	  for (Json::UInt i = 0; ck.isArray () && i < ck.size (); i++)
-	    {
-	      string h = ck[i]["host"].isString () ? ck[i]["host"].asString () : "";
-	      string f = ck[i]["file"].isString () ? ck[i]["file"].asString () : "";
-	      string k = ck[i]["key"].isString () ? ck[i]["key"].asString () : "";
-	      /* key: a [common] key as it is, "[section] key" for another section, the database name for databases.txt,
-	         anything (or nothing) for cubrid_hosts.conf, which is applied as a whole */
-	      string name = k, sec;
-	      if (!k.empty () && k[0] == '[')
-		{
-		  size_t e = k.find ("] ");
-		  sec = e == string::npos ? "" : k.substr (1, e - 1);
-		  name = e == string::npos ? "" : k.substr (e + 2);
-		}
-	      const char *word = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
-	      bool key_ok = !name.empty () && name.find_first_not_of (word) == string::npos
-		&& (k[0] != '[' || (!sec.empty () && sec.find_first_not_of (string (word) + "@.-") == string::npos));
-	      if (f == "cubrid_hosts.conf")
-		{
-		  k = "";
-		  key_ok = true;
-		}
-	      else if (f == "databases.txt")
-		{
-		  key_ok = valid_name (k);
-		}
-	      if (!valid_name (h) || (f != "cubrid_ha.conf" && f != "cubrid.conf" && f != "cubrid_hosts.conf" && f != "databases.txt") || !key_ok)
-		{
-		  return give_up ("invalid changed_keys[" + std::to_string (i) + "] (host, file cubrid_ha.conf|cubrid.conf|cubrid_hosts.conf|databases.txt, key)");
-		}
-	      args.insert (args.end (), { "--changed-key", h + ":" + f + ":" + k });
-	    }
-	  if (req_str (request, "confirm_node_restart") == "yes")
-	    {
-	      args.push_back ("--confirm-node-restart");
-	    }
 	}
       uuid = new_uuid ();
       dir = jobs_root () + "/" + uuid;
@@ -3745,6 +3700,15 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	      args.push_back (line);
 	    }
 	}
+      /* the job of that folder: its saved arguments (one per line) have --mode restart for a restart */
+      job_kind = "add_nodes";
+      for (size_t i = 0; i + 1 < args.size (); i++)
+	{
+	  if (args[i] == "--mode" && args[i + 1] == "restart")
+	    {
+	      job_kind = "restart";
+	    }
+	}
       /* rollback: put back the copies from before the job also over files changed after it (changed_after_job);
 	 for this request only, never saved with the job's arguments */
       if (action == "rollback" && req_str (request, "overwrite_changed") == "yes")
@@ -3880,7 +3844,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
     response["failure"] = f;
     return give_up_code ("job_dir_unwritable", what + (os_error != 0 ? string (": ") + strerror (os_error) : string ("")));
   };
-  int lr = lock_reserve (uuid, &why, &lock_prev, apply ? string ("ha_apply_config") : string ("ha_add_nodes"));
+  int lr = lock_reserve (uuid, &why, &lock_prev, job_kind);
   if (lr > 0)
     {
       /* the job that holds this host's lock, so the screen can open it again (and roll it back) */
@@ -3902,9 +3866,9 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  Json::Value o;
 	  o["host"] = hn;
 	  o["uuid"] = lu;
-	  /* row 42: a job that is starting has no job file yet: its task is on the lock line (empty when unknown) */
-	  o["task"] = w == "starting" ? (lt == "ha_add_nodes" || lt == "ha_apply_config" ? lt : string ("")) : hj["task"].empty () ?
-		      string ("ha_add_nodes") : hj["task"];
+	  /* row 42: a job that is starting has no job file yet: its job is on the lock line (empty when unknown) */
+	  o["task"] = "ha_task";
+	  o["job"] = w == "starting" ? (lt == "add_nodes" || lt == "restart" ? lt : string ("")) : hj["job"];
 	  o["status"] = w == "starting" ? string ("starting") : hst;
 	  response["lock_owner"] = o;
 	}
@@ -3958,7 +3922,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	  Json::Value &a = acc[i];
 	  if (!a.isObject ())
 	    {
-	      LOG_WARN ("ha_add_nodes: db_accounts[%u] is not an object: not used", (unsigned) i);
+	      LOG_WARN ("ha_task: db_accounts[%u] is not an object: not used", (unsigned) i);
 	      continue;
 	    }
 	  lock_touch (uuid);	/* each check can take half a minute */
@@ -3970,7 +3934,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	    }
 	  if (!valid_name (db))
 	    {
-	      LOG_WARN ("ha_add_nodes: db_accounts[%u] has no valid db name: not used", (unsigned) i);
+	      LOG_WARN ("ha_task: db_accounts[%u] has no valid db name: not used", (unsigned) i);
 	      wipe (pw);
 	      continue;
 	    }
@@ -4134,7 +4098,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       }
     if (!write_file (dir + "/job.tmp.request", out, 0600) || rename ((dir + "/job.tmp.request").c_str (), (dir + "/job").c_str ()) != 0)
       {
-	LOG_WARN ("ha_add_nodes: cannot note the rollback request in %s/job: %s", dir.c_str (), strerror (errno));
+	LOG_WARN ("ha_task: cannot note the rollback request in %s/job: %s", dir.c_str (), strerror (errno));
 	unlink ((dir + "/job.tmp.request").c_str ());
       }
   };
@@ -4169,7 +4133,7 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
 	{
 	  /* the job runs: its own pid (job file) keeps its ssh folder from the sweep; only the first 2 minutes'
 	     status before its first state go by the folder's age */
-	  LOG_WARN ("ha_add_nodes: cannot write %s/watch_pid: %s", dir.c_str (), strerror (errno));
+	  LOG_WARN ("ha_task: cannot write %s/watch_pid: %s", dir.c_str (), strerror (errno));
 	}
       /* answer once the script has written its first state: a status call right after this answer then sees
 	 this job running at its first step (rollback and cleanup: not the earlier job's end state) */
@@ -4191,17 +4155,18 @@ ha_job (Json::Value &request, Json::Value &response, bool apply)
       return fail_resp (response, spawned ? "the script ended before it wrote its first state"
 			: string ("cannot start ") + watch_path () + (exec_error != 0 ? string (": ") + strerror (exec_error) : string ("")));
     }
-  LOG_INFO ("ha_add_nodes: %s job %s started", action.c_str (), uuid.c_str ());
+  LOG_INFO ("ha_task: %s %s job %s started", job_kind.c_str (), action.c_str (), uuid.c_str ());
   response["uuid"] = uuid;
   response["action"] = action;
+  response["job"] = job_kind;
   response["job_status"] = "running";
   response["node_checks"] = node_checks_json (node_checks_text (ls.nodes));
   return build_server_header (response, ERR_NO_ERROR, "none");
 }
 
-/* ha_add_nodes_status: uuid, offset -> the job, its steps, the plan and the log from offset */
-int
-ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
+/* status: uuid, offset -> the job, its steps, the plan and the log from offset */
+static int
+ha_status (Json::Value &request, Json::Value &response)
 {
   string uuid = req_str (request, "uuid"), off_s = req_str (request, "offset", "0");
   if (!valid_uuid (uuid) || off_s.empty () || off_s.find_first_not_of ("0123456789") != string::npos)
@@ -4284,6 +4249,7 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
     }
   response["uuid"] = uuid;
   response["action"] = job["action"];
+  response["job"] = job["job"];
   response["job_status"] = status;
   response["phase"] = status == "interrupted" ? "done" : job["phase"];
   response["case"] = atoi (job["case"].c_str ());
@@ -4475,7 +4441,8 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
       Json::Value o;
       o["host"] = job["lock_owner_host"];
       o["uuid"] = job["lock_owner_uuid"];
-      o["task"] = job["lock_owner_task"];
+      o["task"] = "ha_task";
+      o["job"] = job["lock_owner_job"];
       o["status"] = job["lock_owner_status"];
       response["lock_owner"] = o;
     }
@@ -4584,7 +4551,8 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
 	  Json::Value o;
 	  o["host"] = job["rollback_lock_owner_host"];
 	  o["uuid"] = job["rollback_lock_owner_uuid"];
-	  o["task"] = job["rollback_lock_owner_task"];
+	  o["task"] = "ha_task";
+	  o["job"] = job["rollback_lock_owner_job"];
 	  o["status"] = job["rollback_lock_owner_status"];
 	  response["rollback_lock_owner"] = o;
 	}
@@ -4713,9 +4681,9 @@ ext_ha_add_nodes_status (Json::Value &request, Json::Value &response)
   return build_server_header (response, ERR_NO_ERROR, "none");
 }
 
-/* ha_add_nodes_cancel: uuid -> SIGTERM to the script only (it decides when the cancel takes effect) */
-int
-ext_ha_add_nodes_cancel (Json::Value &request, Json::Value &response)
+/* cancel: uuid -> SIGTERM to the script only (it decides when the cancel takes effect) */
+static int
+ha_cancel (Json::Value &request, Json::Value &response)
 {
   string uuid = req_str (request, "uuid");
   if (!valid_uuid (uuid))

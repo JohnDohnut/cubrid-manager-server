@@ -14,9 +14,9 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-# ha_watch.sh - runs ha_add_nodes.sh (already open on fd 3, hashed by the manager) and, however it ends, closes the
+# ha_watch.sh - runs ha_task.sh (already open on fd 3, hashed by the manager) and, however it ends, closes the
 # job's ssh connections (one ControlMaster per node) and removes their socket folder.
-#   ha_watch.sh --ssh-config <file> --cp-dir <folder> -- <ha_add_nodes.sh arguments...>
+#   ha_watch.sh --ssh-config <file> --cp-dir <folder> -- <ha_task.sh arguments...>
 # A cancel goes to the script's pid (job file), not to this shell.
 
 # the manager runs this file from fd 4 (the descriptor it hashed): not passed on

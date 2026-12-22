@@ -14,9 +14,9 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-# ha_add_nodes.sh - promote a single database server to an HA master and/or add slaves and replicas to an HA group.
+# ha_task.sh - promote a single database server to an HA master and/or add slaves and replicas to an HA group.
 #
-#   ha_add_nodes.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
+#   ha_task.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
 #     --master-host <name>            the HA master's node name (default: this server; on a slave or a replica, the
 #                                     master of its heartbeat list); when given it has to be that node
 #     --db <db>                       (single server only) a database to put into HA; repeat for more
@@ -69,7 +69,7 @@
 # this server runs its own ha_node.sh the same way. --node-script-sha256 is the manager's reference hash of it.
 
 {
-PROG=ha_add_nodes.sh
+PROG=ha_task.sh
 # the manager runs this file from fd 3 (the descriptor it hashed): not passed on to the servers started here
 exec 3<&-
 
@@ -189,6 +189,8 @@ fi
 [[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
 case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
 case $MODE in add|apply) ;; *) echo "$PROG: bad --mode (add or apply)" >&2; exit 2 ;; esac
+# the job (task ha_task): its name on the lock lines and in the job file
+JOB_KIND=add_nodes; [ "$MODE" = apply ] && JOB_KIND=restart
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
 mkdir -p "$JOB_DIR" || exit 2
@@ -1526,7 +1528,7 @@ action_for() {
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
-    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
+    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <job> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
     lock_owner_unreachable) echo "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty \$CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid" ;;
     stale_group_lock) echo "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over" ;;
     undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
@@ -3851,14 +3853,14 @@ old_records_json() {
   done
   printf ']'
 }
-# stale_locks_json: [{node, holder_host, uuid, task, status}] of the plan
+# stale_locks_json: [{node, holder_host, uuid, task (ha_task), job, status}] of the plan
 stale_locks_json() {
   local x f=() first=1
   printf '['
   for x in "${STALE_LOCKS[@]}"; do
     tsplit "$x"
     [ $first = 1 ] || printf ','; first=0
-    printf '{"node":%s,"holder_host":%s,"uuid":%s,"task":%s,"status":%s}' "$(json_str "${TF[0]}")" "$(json_str "${TF[1]}")" "$(json_str "${TF[2]}")" "$(json_str "${TF[3]}")" "$(json_str "${TF[4]}")"
+    printf '{"node":%s,"holder_host":%s,"uuid":%s,"task":"ha_task","job":%s,"status":%s}' "$(json_str "${TF[0]}")" "$(json_str "${TF[1]}")" "$(json_str "${TF[2]}")" "$(json_str "${TF[3]}")" "$(json_str "${TF[4]}")"
   done
   printf ']'
 }
@@ -4125,8 +4127,7 @@ owner_reach() {
 # it does not, the line is listed as stale with status owner_unreachable and taken over only with
 # --take-over-lost-owner (the machine is tried again right before). On a refusal the locks taken here are let go.
 group_lock() {
-  local op=$1 h line oh ou ot st x task=ha_add_nodes
-  [ "$MODE" = apply ] && task=ha_apply_config
+  local op=$1 h line oh ou ot st x task=$JOB_KIND
   STALE_LOCKS=()
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
@@ -4161,9 +4162,9 @@ group_lock() {
       fi
     fi
     gl_refused_free
-    JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_task]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
+    JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_job]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
     [ "$st" = unknown ] && JOB[lock_owner_status]=unknown
-    fail busy "$h: another job holds the HA group lock: $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
+    fail busy "$h: another job holds the HA group lock: ha_task $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
     return 1
   done
   if [ ${#STALE_LOCKS[@]} -gt 0 ] && [ "$op" = take ]; then
@@ -4190,8 +4191,7 @@ gl_refused_free() {
 }
 # group_lock_free: lets go of this job's lock line on its nodes (not on abandoned ones; only a line of this job)
 group_lock_free() {
-  local h task=ha_add_nodes
-  [ "$MODE" = apply ] && task=ha_apply_config
+  local h task=$JOB_KIND
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
     if ! on_node "$h" 60 0 glock free "$L" "$UUID" "$task"; then
@@ -4307,7 +4307,7 @@ rb_orig_held() {
 rb_not_started() {
   local code=${JOB[error]:-$1} msg=${JOB[message]:-} act ok=0 kvl k
   # the job that held the group lock and refused this rollback (busy): kept apart from the job's own lock_owner_*
-  local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [task]=${JOB[lock_owner_task]:-} [status]=${JOB[lock_owner_status]:-})
+  local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [job]=${JOB[lock_owner_job]:-} [status]=${JOB[lock_owner_status]:-})
   act=$(action_for "$code")
   [ -n "${JOB[error_action]:-}" ] && act=${JOB[error_action]}
   if rb_orig_held; then lock_edit lock_block_fn; ok=1; else lock_edit lock_free_fn; fi
@@ -4321,7 +4321,7 @@ rb_not_started() {
   # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
   [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
   JOB[rollback_not_started]=$code JOB[rollback_not_started_message]=$msg
-  for k in host uuid task status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
+  for k in host uuid job status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
   JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
   JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
   # no room for the new file: the job's own file comes back as it was (a rename needs no room), not the rollback's
@@ -4403,7 +4403,7 @@ fi
 RB_BEGUN=0
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
-JOB[task]=$([ "$MODE" = apply ] && echo ha_apply_config || echo ha_add_nodes)
+JOB[task]=ha_task JOB[job]=$JOB_KIND
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then JOB[auto_rollback]=$([ "$AUTO_ROLLBACK" = 1 ] && echo yes || echo no); fi
 # the step table first, so the first state the manager sees already has a running step
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then

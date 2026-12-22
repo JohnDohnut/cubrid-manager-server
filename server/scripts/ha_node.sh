@@ -14,7 +14,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-# ha_node.sh - the node side of ha_add_nodes.sh: one action per call on an HA node (or on this server), started by
+# ha_node.sh - the node side of ha_task.sh: one action per call on an HA node (or on this server), started by
 # "ssh <node> <$CUBRID>/share/cms/ha_node.sh" with the call on stdin (see node_main). Installed with the manager.
 # Each call prints its result between "@@BEGIN" and "@@END <status>", so text from login files does not mix in.
 
@@ -649,7 +649,7 @@ node_ha_stop() {   # M16: the HA servers and log copies of this node must be gon
 
 node_master_start() { node_detached cub_master; sleep 2; cub_master_running; }
 
-# ---- the full restart of an HA group (ha_add_nodes.sh): every node stops, then they start from the old master
+# ---- the full restart of an HA group (ha_task.sh): every node stops, then they start from the old master
 
 # down [<db>...] : heartbeat stop (when HA runs), the given databases (running without HA) stop, the broker and the
 # gateway stop (when they run), then cub_master (cub_commdb -A). Not cubrid service stop: the manager keeps running
@@ -758,7 +758,7 @@ node_repl_info() {
   return 0
 }
 
-# ---- applying changed HA settings to a running group (ha_add_nodes.sh --mode apply)
+# ---- applying changed HA settings to a running group (ha_task.sh --mode apply)
 
 # apply_probe [<db>...] : the settings in the files and what the running processes use, to find what changed
 #   FILE_HA <key>=<value>     cubrid_ha.conf [common]           FILE_UUH= / FILE_HAMODE=   cubrid.conf [common]
@@ -1114,11 +1114,11 @@ node_clear() {
 
 node_remove() { local p; for p in "$@"; do rm -rf "$p"; done; }
 
-# ---- the HA group lock: one line "<host> <uuid> <task> <epoch>" in $CUBRID/tmp/ha_add_nodes/group_lock on every node
+# ---- the HA group lock: one line "<host> <uuid> <job> <epoch>" (job: add_nodes or restart, of the task ha_task) in $CUBRID/tmp/ha_add_nodes/group_lock on every node
 # of a job (its own host too), written and read under flock. A job of any manager of the group takes it on all its
 # nodes at S1; the node itself does not judge the holder (the job asks the holder's host for its job state)
 glock_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes/group_lock"; }
-# glock <take|check|free|force> <host> <uuid> <task> [<old uuid>]: GLOCK_OK, GLOCK_FREE, GLOCK_HELD <line>
+# glock <take|check|free|force> <host> <uuid> <job> [<old uuid>]: GLOCK_OK, GLOCK_FREE, GLOCK_HELD <line>
 node_glock() {
   local op=$1 h=$2 u=$3 t=$4 old=${5:-} f cur fd
   f=$(glock_file)
@@ -1350,7 +1350,7 @@ allowed() {
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
     old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
     glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
-      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^ha_(add_nodes|apply_config)$ ]] || return 1
+      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^(add_nodes|restart)$ ]] || return 1
       [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
     job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
     clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
