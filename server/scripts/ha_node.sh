@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261215.3
+SCRIPT_VERSION=5.0.0-20261222.1
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -681,30 +681,121 @@ node_down() {
 
 # ha_start_bg <tag> : cubrid heartbeat start in the background (the caller goes on at once: the old master alone
 # stays to-be-active until a node it has no log copy of starts, although its heartbeat start itself ends after its
-# process check, about 14 s on 11.4.5); ha_start_result <tag> reads its end: "RUNNING", or the output and "RC <status>"
-hb_start_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes_hbstart.$1"; }
-node_ha_start_bg() {
-  local f
-  f=$(hb_start_file "$1")
+# process check, about 14 s on 11.4.5); ha_start_result <tag> reads its end: "RUNNING", or the output and "RC <status>".
+# The same background run as bg_run (D21), under the tag hb.<tag>: bg_kill hb.<tag> ends it
+node_ha_start_bg() { node_bg_run "hb.$1" ha_start; }
+node_ha_start_result() { node_bg_result "hb.$1"; }
+
+# ---- D21: starts the job waits for without a time limit. The job starts the command in the background through this
+# script (bg_run), reads its end with short calls (bg_result) and, in between, how the databases it starts boot
+# (boot_progress). A cancel ends the command with every process it started that is still its descendant (bg_kill);
+# what left it (a daemon: cub_master, a server that detached) is listed and may go on booting.
+bg_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes_bg.$1"; }
+# bg_run <tag> <action> [args...]: a start action of this script (ha_start, server_start, server_ensure, up_rest) in
+# the background, run by this script itself (the same checks), its own session; "STARTED <pid>"
+node_bg_run() {
+  local tag=$1 f
+  shift
+  f=$(bg_file "$tag")
   mkdir -p "$CUBRID/tmp" || return 1
-  rm -f "$f.out" "$f.rc"
+  rm -f "$f.out" "$f.rc" "$f.pid" "$f.call"
   # M08: its end is read from these files: they must be writable before anything starts
   { : > "$f.out" && : > "$f.rc" && rm -f "$f.rc"; } 2>/dev/null || { echo "cannot write $f.out and $f.rc"; rm -f "$f.out" "$f.rc"; return 1; }
-  ( close_fds; exec setsid bash -c 'cubrid heartbeat start > "$1.out" 2>&1 < /dev/null; echo $? > "$1.rc"' _ "$f" ) </dev/null >/dev/null 2>&1 &
+  { printf '%s\n' "$(( $# + 2 ))"; printf '%s\0' --job "$JOB" "$@"; } > "$f.call" || { echo "cannot write $f.call"; rm -f "$f.out"; return 1; }
+  ( close_fds; exec setsid bash -c 'bash "$1" < "$2.call" > "$2.out" 2>&1; echo $? > "$2.rc"' _ "$HERE_FILE" "$f" ) </dev/null >/dev/null 2>&1 &
+  echo "$!" > "$f.pid"
   echo "STARTED $!"
 }
-node_ha_start_result() {
+# bg_result <tag>: "RUNNING", or the command's output and "RC <its status>" (its files go then); NOT_STARTED
+node_bg_result() {
   local f rc out
-  f=$(hb_start_file "$1")
+  f=$(bg_file "$1")
   if [ ! -e "$f.rc" ]; then
     if [ -e "$f.out" ]; then echo "RUNNING"; return 0; fi
     echo "NOT_STARTED"; return 1
   fi
-  rc=$(cat "$f.rc"); out=$(cat "$f.out" 2>/dev/null)
+  rc=$(cat "$f.rc"); out=$(awk '/^@@BEGIN$/ { on=1; next } /^@@END / { on=0; next } on' "$f.out" 2>/dev/null)
   echo "$out"
-  echo "RC $rc"
-  rm -f "$f.out" "$f.rc"
-  [ "$rc" = 0 ] && [[ $out != *": fail"* ]]
+  rc=$(sed -n 's/^@@END \([0-9]*\).*/\1/p' "$f.out" 2>/dev/null | tail -1)
+  echo "RC ${rc:-1}"
+  rm -f "$f.out" "$f.rc" "$f.pid" "$f.call"
+  [ "${rc:-1}" = 0 ]
+}
+# descendants <pid>: the processes under it (children first)
+descendants() {
+  local c
+  for c in $(awk -v p="$1" '{ s=$0; sub(/.*\) /, "", s); split(s, f, " "); if (f[2] == p) { n=split(FILENAME, q, "/"); print q[3] } }' /proc/[0-9]*/stat 2>/dev/null); do
+    descendants "$c"; echo "$c"
+  done
+}
+# bg_kill <tag> [<db>...]: TERM to the background command and every process under it, KILL after 10 s; "KILLED",
+# then "LEFT <program> <pid> [<db>]" for this account's cub_master and the servers of <db> that run (started by it
+# and detached, or running before): the next stop stops them
+node_bg_kill() {
+  local tag=$1 f p ps i db
+  shift
+  f=$(bg_file "$tag")
+  p=$(cat "$f.pid" 2>/dev/null)
+  if [[ $p =~ ^[0-9]+$ ]] && [ -d "/proc/$p" ]; then
+    ps="$(descendants "$p") $p"
+    kill -TERM $ps 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      local alive=""
+      for p in $ps; do [ -d "/proc/$p" ] && alive+=" $p"; done
+      [ -z "$alive" ] && break
+      sleep 1
+    done
+    for p in $ps; do kill -KILL "$p" 2>/dev/null; done
+  fi
+  rm -f "$f.out" "$f.rc" "$f.pid" "$f.call"
+  echo KILLED
+  for p in $(own_pids cub_master); do echo "LEFT cub_master $p"; done
+  for db in "$@"; do for p in $(own_server_pids "$db"); do echo "LEFT cub_server $p $db"; done; done
+  return 0
+}
+own_pids() {   # own_pids <program>: this account's processes running it (argv0 or after an emulator)
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in " $1 "*|*"/$1 "*) echo "${f#/proc/}" ;; esac
+  done
+}
+own_server_pids() {   # own_server_pids <db>
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *"cub_server $1 "*|*"cub_server $1") echo "${f#/proc/}" ;; esac
+  done
+}
+# boot_progress <db>...: "BOOT <db> <state> [<percent> <phase>]" per database. state: none (no server process),
+# starting (a process; no recovery seen in its error log yet), recovering, recovered (recovery finished, not yet
+# registered), registered (cub_master lists it: it takes connections). Recovery start and end (-1128, -1129) are
+# always in the server error log; the percent (-1301, REDO or UNDO) only when recovery_progress_logging_interval > 0
+node_boot_progress() {
+  local db pid st reg log pct ph line
+  reg=$(timeout 30 "${EN[@]}" cubrid server status 2>/dev/null </dev/null)
+  for db in "$@"; do
+    pid=$(own_server_pids "$db" | head -1)
+    if [ -z "$pid" ]; then echo "BOOT $db none"; continue; fi
+    if printf '%s\n' "$reg" | grep -qE "^ *(HA-)?Server $db \("; then echo "BOOT $db registered"; continue; fi
+    st=starting pct="" ph=""
+    # the server's error log of this start: the newest one of the database (each start opens a new one; no find on
+    # some installs, so a glob)
+    log=""
+    for line in "$CUBRID/log/server/${db}_"*.err; do [ -f "$line" ] && { [ -z "$log" ] || [ "$line" -nt "$log" ]; } && log=$line; done
+    if [ -n "$log" ]; then
+      grep -q 'CODE = -1128 ' "$log" 2>/dev/null && st=recovering
+      grep -q 'CODE = -1129 ' "$log" 2>/dev/null && st=recovered
+      if [ "$st" = recovering ]; then
+        line=$(grep -oE 'Log recovery: (REDO|UNDO) [^(]*\([0-9]+/[0-9]+\), [0-9]+' "$log" 2>/dev/null | tail -1)
+        if [ -n "$line" ]; then ph=$(printf '%s' "$line" | sed -E 's/^Log recovery: (REDO|UNDO).*/\1/'); pct=${line##*, }; fi
+      fi
+    fi
+    echo "BOOT $db $st${pct:+ $pct $ph}"
+  done
+  return 0
 }
 
 # manager_start: cubrid manager start from the account's home folder. The manager keeps the folder it starts in,
@@ -1198,7 +1289,11 @@ allowed() {
     free|writable|exists|realpath) paths_ok "$@" ;;
     master_down|master_start|ha_start|ha_stop|reload|reload_ensure) [ $# -eq 0 ] ;;
     down) names_ok "$@" ;;
-    ha_start_bg|ha_start_result) [ $# -eq 1 ] && tag_ok "$1" ;;
+    ha_start_bg|ha_start_result|bg_result) [ $# -eq 1 ] && tag_ok "$1" ;;
+    # D21: a start action in the background (its own arguments are checked as for the action itself)
+    bg_run) tag_ok "$1" && case ${2:-} in ha_start|server_start|server_ensure|up_rest) allowed "${@:2}" ;; *) false ;; esac ;;
+    bg_kill) [[ ${1:-} =~ ^(hb\.)?${JOB}\.[0-9]+$ ]] && { shift; names_ok "$@"; } ;;
+    boot_progress) [ $# -ge 1 ] && names_ok "$@" ;;
     up_rest) [[ ${1:-} =~ ^[01]$ && ${2:-} =~ ^[01]$ && ${3:-} =~ ^[01]$ ]] && { shift 3; names_ok "$@"; } ;;
     repl) [[ $1 == start || $1 == stop ]] && names_ok "$2" && [ $# -eq 2 ] ;;
     repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
@@ -1271,6 +1366,10 @@ node_dispatch() {
     down) node_down "$@" ;;
     ha_start_bg) node_ha_start_bg "$@" ;;
     ha_start_result) node_ha_start_result "$@" ;;
+    bg_run) node_bg_run "$@" ;;
+    bg_result) node_bg_result "$@" ;;
+    bg_kill) node_bg_kill "$@" ;;
+    boot_progress) node_boot_progress "$@" ;;
     up_rest) node_up_rest "$@" ;;
     reload) node_reload ;;
     reload_ensure) node_reload_ensure ;;

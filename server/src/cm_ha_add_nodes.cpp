@@ -3003,7 +3003,7 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
  *	     repl_verify_sec, clear_stale_locks, take_over_lost_owner; the keys of node adding are refused (usage)
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
- *	     confirm_full_restart / restart_later (yes), master_active_idle_sec (10..99999), service_heartbeat (yes|no),
+ *	     confirm_full_restart / restart_later (yes), service_heartbeat (yes|no),
  *	     repl_verify_sec (30..99999), auto_rollback (yes|no, default no),
  *	     confirm_old_records_removal (yes: remove what an earlier node of a name being added left, the plan's
  *	     old_records) with dba_passwords[] ({db, password}, run only: the databases of the plan's
@@ -3058,12 +3058,22 @@ ext_ha_task (Json::Value &request, Json::Value &response)
 	  response["error"] = "usage";
 	  return fail_resp (response, "invalid or missing job (add_nodes or restart)");
 	}
+      /* D21: the wait for the old master has no time limit (a cancel ends it): its old limit is refused, not ignored */
+      if (request.isMember ("master_active_idle_sec"))
+	{
+	  const Json::Value &v = request["master_active_idle_sec"];
+	  if (!v.isNull () && !(v.isString () && v.asString ().empty ()))
+	    {
+	      response["error"] = "usage";
+	      return fail_resp (response, "invalid master_active_idle_sec (removed: the wait for the old master has no time limit, a cancel ends it)");
+	    }
+	}
       if (job == "restart")
 	{
 	  /* the restart of a running group takes its nodes from this server's HA lists and changes no file: the keys
 	     of node adding are refused, not ignored. An empty value counts as not given; keys this task does not know
 	     are ignored as for every task */
-	  const char *not_for_restart[] = { "new_nodes", "master_host", "db_names", "db_name", "master_active_idle_sec",
+	  const char *not_for_restart[] = { "new_nodes", "master_host", "db_names", "db_name",
 	    "plan_uuid", "changed_keys", "restart_later", "confirm_node_restart", "confirm_master_restart",
 	    "confirm_other_db_restart", "confirm_new_node_db_restart", "confirm_old_records_removal", "dba_passwords",
 	    "db_accounts", "name_resolution", "hosts_entries", "start_ha", "service_heartbeat", "transfer_limit_mb_per_sec",
@@ -3578,15 +3588,6 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
       if (req_str (request, "confirm_old_records_removal") == "yes")
 	{
 	  args.push_back ("--confirm-old-records-removal");
-	}
-      string idle = req_str (request, "master_active_idle_sec");
-      if (!idle.empty ())
-	{
-	  if (idle.size () > 5 || idle.find_first_not_of ("0123456789") != string::npos || std::stoi (idle) < 10)
-	    {
-	      return give_up ("invalid master_active_idle_sec (10 or more seconds)");
-	    }
-	  args.insert (args.end (), { "--master-active-idle-sec", idle });
 	}
       string rvs = req_str (request, "repl_verify_sec");
       if (!rvs.empty ())
@@ -4318,6 +4319,26 @@ ha_status (Json::Value &request, Json::Value &response)
     {
       response["full_restart_downtime_sec"] = atoi (job["full_downtime_sec"].c_str ());
     }
+  /* D21: what the running job waits for without a time limit (a cancel ends it): master_server, master_active,
+     ha_start, start_command or promoted_active, its node and since when, and the boot of the databases there:
+     boot_state none|starting|recovering|recovered|registered|unknown (no answer), recovery_percent and
+     recovery_phase (REDO|UNDO, only when the server logs its recovery progress) */
+  if (status == "running" && !job["waiting_for"].empty ())
+    {
+      response["waiting_for"] = job["waiting_for"];
+      response["waiting_node"] = job["waiting_node"];
+      long since = atol (job["waiting_since"].c_str ());
+      response["waiting_sec"] = since > 0 && time (NULL) >= since ? (Json::Int) (time (NULL) - since) : 0;
+      response["boot_state"] = job["boot_state"];
+      if (!job["recovery_percent"].empty ())
+	{
+	  response["recovery_percent"] = atoi (job["recovery_percent"].c_str ());
+	  response["recovery_phase"] = job["recovery_phase"];
+	}
+    }
+  /* D21: a cancelled start leaves what it started booting ("<host>:<program>:<pid>[:<db>] ..."; <host>:unknown when
+     its end could not be checked): the next stop of that node ends it */
+  response["left_starting"] = job["left_starting"];
   Json::Value dbs (Json::arrayValue);
   std::istringstream ds (job["db_names"]);
   string x;
