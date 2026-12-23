@@ -58,6 +58,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1429,6 +1430,13 @@ namespace
     return job["ending"].empty () ? string ("interrupted") : job["ending"];
   }
 
+  /* the temporary file a status or job list request writes the job file through: its own per process and thread, so
+   * two requests that mark the same job at once do not write into one file (the last rename wins, both whole) */
+  string status_tmp (const string &dir)
+  {
+    return dir + "/job.tmp.status." + std::to_string ((long) getpid ()) + "." + std::to_string ((long) syscall (SYS_gettid));
+  }
+
   /* a job that died after deciding its end: the job file gets that status (the rest of the file is already final) */
   void settle_ending (const string &dir, std::map<string, string> &job)
   {
@@ -1443,11 +1451,12 @@ namespace
       {
 	text += kv.first + "=" + kv.second + "\n";
       }
-    if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
+    string tmp = status_tmp (dir);
+    if (!write_file (tmp, text, 0600) || rename (tmp.c_str (), (dir + "/job").c_str ()) != 0)
       {
 	/* the answer still has the end; the file keeps "running" and the next call settles it again */
 	LOG_WARN ("ha_task: cannot write the end (%s) of %s: %s", job["ending"].c_str (), dir.c_str (), strerror (errno));
-	unlink ((dir + "/job.tmp.status").c_str ());
+	unlink (tmp.c_str ());
       }
   }
 
@@ -1593,9 +1602,10 @@ namespace
       {
 	text += kv.first + "=" + kv.second + "\n";
       }
-    if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
+    string tmp = status_tmp (dir);
+    if (!write_file (tmp, text, 0600) || rename (tmp.c_str (), (dir + "/job").c_str ()) != 0)
       {
-	unlink ((dir + "/job.tmp.status").c_str ());
+	unlink (tmp.c_str ());
 	if (!ro)
 	  {
 	    unwritable ();	/* a full disk: the folder looked writable */
