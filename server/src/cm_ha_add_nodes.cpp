@@ -1541,6 +1541,68 @@ namespace
     return "";
   }
 
+  /* a job whose script and watcher are gone without finishing: the job file is marked interrupted (where it stopped,
+   * what to do), as the watcher does when only the script died. status and the job list both show it so */
+  void mark_interrupted (const string &dir, std::map<string, string> &job)
+  {
+    string at = interrupted_at (dir, job);	/* before phase is set to done */
+    job["status"] = "interrupted";
+    job["phase"] = "done";
+    job["error"] = "interrupted";
+    /* a plan changes nothing; a cleanup only removes the databases the job kept (a second one removes the rest) */
+    string act = job["action"];
+    string tail = act == "plan" ? string ("; a plan changes nothing on the nodes")
+      : act == "cleanup" ? string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
+      : string ("; what it changed so far stays until it is rolled back");
+    string again = act == "plan" ? string ("Run the plan again.")
+      : act == "cleanup" ? string ("Run the cleanup again: it removes the kept folders that are left.") : action_of ("interrupted");
+    /* the job folder cannot be written (read-only, or its disk is full): the script could not record its end there
+       either, so the message does not say it was killed, and the folder has to be writable before anything else */
+    auto unwritable = [&] ()
+    {
+      job["message"] = "the job stopped without recording its end (its folder " + dir
+	+ " cannot be written: read-only or full) " + at + tail;
+      again[0] = (char) tolower ((unsigned char) again[0]);
+      job["error_action"] = "Make " + dir + " writable again (free space on its disk, or a read-only mount), then " + again;
+      /* not recorded, so each call marks it again: the end is the last write of its job file or log (not now) */
+      struct stat st;
+      time_t last = 0;
+      for (const char *f : { "/job", "/log" })
+	{
+	  if (stat ((dir + f).c_str (), &st) == 0 && st.st_mtime > last)
+	    {
+	      last = st.st_mtime;
+	    }
+	}
+      if (last > 0)
+	{
+	  job["ended_at"] = std::to_string ((long) last);
+	}
+    };
+    job["message"] = "the job stopped without finishing (killed) " + at + tail;
+    job["error_action"] = again;
+    job["ended_at"] = std::to_string ((long) time (NULL));
+    /* the new file replaces the old one by rename: only the folder has to be writable */
+    bool ro = access (dir.c_str (), W_OK) != 0;
+    if (ro)
+      {
+	unwritable ();
+      }
+    string text;
+    for (const auto &kv : job)
+      {
+	text += kv.first + "=" + kv.second + "\n";
+      }
+    if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
+      {
+	unlink ((dir + "/job.tmp.status").c_str ());
+	if (!ro)
+	  {
+	    unwritable ();	/* a full disk: the folder looked writable */
+	  }
+      }
+  }
+
   /* the manager's environment for the job (watch, job, this server's node calls): without the askpass variables,
      which would turn ha_task.sh into its askpass mode */
   vector<string> job_env ()
@@ -3355,6 +3417,11 @@ ha_jobs (Json::Value &response)
       if (st == "running" && !alive)
 	{
 	  st = ended_as (job);
+	  /* marked as status marks it (same condition): the list shows the same message and end */
+	  if (st == "interrupted" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
+	    {
+	      mark_interrupted (root + "/" + u, job);
+	    }
 	}
       bool holds = alive || job["lock_held"] == "yes" || st == "rollback_blocked"
 	|| (st == "interrupted" && job["action"] != "plan" && job["action"] != "cleanup");
@@ -4253,47 +4320,7 @@ ha_status (Json::Value &request, Json::Value &response)
     {
       status = "interrupted";	/* the script is gone without finishing: `rollback` can undo what it did */
       /* the watcher marks the job file; when it is gone too (killed, a reboot), this does */
-      string at = interrupted_at (dir, job);	/* before phase is set to done */
-      job["status"] = status;
-      job["phase"] = "done";
-      job["error"] = "interrupted";
-      /* a plan changes nothing; a cleanup only removes the databases the job kept (a second one removes the rest) */
-      string act = job["action"];
-      string tail = act == "plan" ? string ("; a plan changes nothing on the nodes")
-	: act == "cleanup" ? string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
-	: string ("; what it changed so far stays until it is rolled back");
-      string again = act == "plan" ? string ("Run the plan again.")
-	: act == "cleanup" ? string ("Run the cleanup again: it removes the kept folders that are left.") : action_of ("interrupted");
-      /* the job folder cannot be written (read-only, or its disk is full): the script could not record its end there
-         either, so the message does not say it was killed, and the folder has to be writable before anything else */
-      auto unwritable = [&] ()
-      {
-	job["message"] = "the job stopped without recording its end (its folder " + dir
-	  + " cannot be written: read-only or full) " + at + tail;
-	again[0] = (char) tolower ((unsigned char) again[0]);
-	job["error_action"] = "Make " + dir + " writable again (free space on its disk, or a read-only mount), then " + again;
-      };
-      job["message"] = "the job stopped without finishing (killed) " + at + tail;
-      job["error_action"] = again;
-      bool ro = access (dir.c_str (), W_OK) != 0 || access ((dir + "/job").c_str (), W_OK) != 0;
-      if (ro)
-	{
-	  unwritable ();
-	}
-      job["ended_at"] = std::to_string ((long) time (NULL));
-      string text;
-      for (const auto &kv : job)
-	{
-	  text += kv.first + "=" + kv.second + "\n";
-	}
-      if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
-	{
-	  unlink ((dir + "/job.tmp.status").c_str ());
-	  if (!ro)
-	    {
-	      unwritable ();	/* a full disk: the folder looked writable */
-	    }
-	}
+      mark_interrupted (dir, job);
     }
   /* the watcher does this when the script ends, unless it died itself. Not while the script still runs: it writes
      its end state before its last calls on the nodes (letting go of the locks) */

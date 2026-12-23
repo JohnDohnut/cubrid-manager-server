@@ -2204,10 +2204,11 @@ bg_pending_kill() {   # the flags of the call that stopped the job are kept (the
     fi
     # an end already there is only read (nothing is ended); only a start that still runs, or no answer, is ended
     on_node "$h" 60 0 ha_start_result "$t"
-    # no result files there: the call that starts it got no answer and had not started it (yet), so nothing is ended
+    # no files there: its start call got no answer and had not started it (yet; it may still start), or its end was
+    # read already (reading it removes them) and that answer got lost. Nothing is ended
     if [ "$OUT" = NOT_STARTED ]; then
-      unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start was not started yet (its call got no answer: it may still start there)"
-      BGK_NOTE+="${BGK_NOTE:+, }$h not started yet (no answer to its start call)"; continue
+      unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start left no files there (not started, or its end was read already)"
+      BGK_NOTE+="${BGK_NOTE:+, }$h left no start files (not started, or its end was read already)"; continue
     fi
     if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$'; then
       unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start had ended ($(printf '%s\n' "$OUT" | grep '^RC ' | tail -1))"
@@ -2230,6 +2231,9 @@ start_kill() {   # KILL_FAILED=1 when the call that ends it got no answer
     while read -r _ x; do
       [ -n "$x" ] && JOB[left_starting]+="${JOB[left_starting]:+;}$h:${x// /:}"
     done < <(printf '%s\n' "$OUT" | grep '^LEFT ')
+    # the old master's start ended with nothing of it left running: HA does not run there, the group is stopped
+    # there as well (group_down_note no longer says it may run there)
+    [ "$h" = "$MASTER_HOST" ] && ! printf '%s\n' "$OUT" | grep -q '^LEFT ' && JOB[master_start_at]=""
     job_write
     log "$h: the cancelled start was ended${JOB[left_starting]:+; left running: ${JOB[left_starting]}}"
   else
