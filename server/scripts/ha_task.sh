@@ -629,8 +629,12 @@ declare -A BG_PENDING=()
 # checks it first (lost_nodes, lost_actions); added to what is there
 lost_add() {
   [[ " ${JOB[lost_nodes]:-} " == *" $1 "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$1"
-  [[ ${JOB[lost_actions]:-} == *"$2;"* ]] || JOB[lost_actions]+="$2;"
+  # the entries are ";"-separated: compared whole (db-node2 is not node2)
+  [[ ";${JOB[lost_actions]:-}" == *";$2;"* ]] || JOB[lost_actions]+="$2;"
 }
+# the last call as "<host> <action>[ <args>]" and "<action>[ <args>]" (no space after an action without arguments)
+last_call() { printf '%s' "${LAST_ACTION}${LAST_ARGS:+ $LAST_ARGS}"; }
+last_cmd() { printf '%s' "${LAST_ACTION#* }${LAST_ARGS:+ $LAST_ARGS}"; }
 bg_pending_kill() {   # the flags of the call that stopped the job are kept (the report reads them after); BGK_NOTE
   local h t i ms_done=0 sv=("$OUT" "$RC" "$TIMED_OUT" "$CANCEL_KILLED" "$NO_RESULT" "$MAY_HAVE_RUN" "$CONN_LOST" "$UNSENT_NO_ANSWER" "$LAST_NOT_SENT" "$LAST_ACTION" "$LAST_ARGS")
   BGK_NOTE=""
@@ -679,8 +683,7 @@ start_kill() {   # KILL_FAILED=1 when the call that ends it got no answer
     KILL_FAILED=1
     # as for a lost connection: a rollback first checks there that no start or stop still runs (node_quiet: busy
     # ha_start_bg, any "cubrid ... start|stop" of this account), and is blocked when it cannot tell
-    [[ " ${JOB[lost_nodes]:-} " == *" $h "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$h"
-    [[ ${JOB[lost_actions]:-} == *"$h ha_start_bg $tag;"* ]] || JOB[lost_actions]+="$h ha_start_bg $tag;"
+    lost_add "$h" "$h ha_start_bg $tag"
     job_write
   fi
 }
@@ -2384,8 +2387,7 @@ fr_wait_master() {
         log "cancelled wait: $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
         # no answer: the stop may still run there; a rollback checks that node first (lost_nodes)
         if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
-          [[ " ${JOB[lost_nodes]:-} " == *" $c "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$c"
-          [[ ${JOB[lost_actions]:-} == *"$c ha_stop;"* ]] || JOB[lost_actions]+="$c ha_stop;"
+          lost_add "$c" "$c ha_stop"
         fi
       fi
     done
@@ -2572,7 +2574,7 @@ st_full_master_server() {   # <no>: no time limit (D21: waiting_for master_serve
           for db in "${D[@]}"; do
             printf '%s\n' "$OUT" | awk -v d="$db" '$1 == d && $2 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' || missing+=" $db"
           done
-          [ -z "$missing" ] && { FR_MASTER_HB_END=$end FR_MASTER_HB_END_TAG=$tag FR_MASTER_HB_OK_TAG=$tag; wait_clear; log "full restart: the servers of ${D[*]} run on $MASTER_HOST (its cubrid heartbeat start ended with $hrc)"; return 0; }
+          [ -z "$missing" ] && { FR_MASTER_HB_END=$end FR_MASTER_HB_END_TAG=$tag; wait_clear; log "full restart: the servers of ${D[*]} run on $MASTER_HOST (its cubrid heartbeat start ended with $hrc)"; return 0; }
         fi
         OUT=$end
         if [ "$hrc" != 0 ]; then
@@ -2621,12 +2623,14 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
   for i in "${!S_ID[@]}"; do
     case ${S_ID[$i]} in full_start_master|full_start_new) ;; *) continue ;; esac
     [ "${S_NODE[$i]}" = "$h" ] || continue
-    # the old master's start ended with an error while its servers ran (full_master_server took it), and it became
-    # active since (full_wait_master): started
-    if [ "${FR_MASTER_HB_OK_TAG:-}" = "$TAG.$((i + 1))" ]; then
-      log "$h: its cubrid heartbeat start ended with an error, but its servers ran and it became active: taken as started"; continue
+    bg_result "$h" "$TAG.$((i + 1))" && continue
+    # the old master became active (full_wait_master: every database of the job active there): a start that ended with
+    # an error, or whose end cannot be read any more, is taken as started (node adding and the group restart alike).
+    # Not a cancel (130) or a lost connection (255)
+    if [ "$h" = "$MASTER_HOST" ] && [ "$RC" != 130 ] && [ "$RC" != 255 ]; then
+      log "$h: its cubrid heartbeat start ended with an error, but it became active: taken as started ($(one_line "$OUT" | tail -c 300))"; continue
     fi
-    bg_result "$h" "$TAG.$((i + 1))" || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   done
   if fr_existing "$h"; then
     start_cmd "$h" "$(join_by , ${FR_OTHERS[$h]})" up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
@@ -2751,7 +2755,7 @@ rb_check_ha() {
 # right after it, as it may wait for one); when it does not become active nothing more is started.
 # M02: the node and command a group_start (rollback) failed on; the undo line itself is the old master's
 GS_FAIL_NODE="" GS_FAIL_CMD=""
-gs_failed() { GS_FAIL_NODE=${1:-${LAST_ACTION%% *}} GS_FAIL_CMD="${LAST_ACTION#* } ${LAST_ARGS}"; }
+gs_failed() { GS_FAIL_NODE=${1:-${LAST_ACTION%% *}} GS_FAIL_CMD=$(last_cmd); }
 group_start() {
   local dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o rc
   IFS=, read -ra dbs <<< "$1"
@@ -3462,7 +3466,7 @@ fill_fail() {   # fill_fail <index>: the step, node, command and last output lin
   JOB[fail_no]=$((i + 1)); JOB[fail_stage]=${S_STAGE[$i]:-}; JOB[fail_step]=${S_ID[$i]:-}; JOB[fail_node]=${S_NODE[$i]:-}
   JOB[fail_command]="" JOB[fail_stderr]=""
   if [ "${S_STATE[$i]}" = failed ] && [ -n "$LAST_ACTION" ]; then
-    JOB[fail_command]="${LAST_ACTION#* } ${LAST_ARGS}"
+    JOB[fail_command]=$(last_cmd)
     [ -n "${JOB[fail_node]}" ] || JOB[fail_node]=${LAST_ACTION%% *}
     last=$(printf '%s\n' "$OUT" | grep -v '^[[:space:]]*$' | grep -v '^@@' | tail -1 | cut -c1-300)
     JOB[fail_stderr]=$last
@@ -3477,9 +3481,9 @@ report_stop() {
   : > "$JOB_DIR/maybe_running"
   if { [ "${STOP_BLOCKED:-0}" = 1 ] && [ "${LAST_ACTION#* }" != watch ]; } || { [ "$TIMED_OUT" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
     printf '%s\t%s\t%s\n' "${LAST_ACTION%% *}" "${LAST_ACTION#* }" \
-      "$(one_line "no result came back; check on the node whether it still runs: ${LAST_ACTION#* } ${LAST_ARGS}")" > "$JOB_DIR/maybe_running"
+      "$(one_line "no result came back; check on the node whether it still runs: $(last_cmd)")" > "$JOB_DIR/maybe_running"
     # the next plan or run on that node checks it first (earlier_busy)
-    [[ ${JOB[lost_actions]:-} == *"${LAST_ACTION} ${LAST_ARGS};"* ]] || JOB[lost_actions]+="${LAST_ACTION} ${LAST_ARGS};"
+    lost_add "${LAST_ACTION%% *}" "$(last_call)"
   fi
   write_changes "$((i + 1))"
   job_write
@@ -3713,7 +3717,8 @@ rollback_all() {
     done
     # group_start restarts every node with the files it finds there: not while a node of the group has a file that was
     # not put back (its undo failed, or its lines were not tried after a failure there): left for the next rollback
-    if [ "$kind" = group_start ] && [ "$qok" = 1 ]; then
+    # (a run that failed before the first node stopped: group_start has nothing to do, nothing is held)
+    if [ "$kind" = group_start ] && [ "$qok" = 1 ] && [ -n "${JOB[full_down_at]:-}" ]; then
       local gs
       for gs in "${a[@]:1}"; do
         qh=${gs%%/*}
@@ -3765,15 +3770,14 @@ rollback_all() {
       [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$fh RB_FAIL_CMD=$fcmd RB_FAIL_OUT=$ud; }
       unrestored+="$h $kind ${args//$'\t'/ };"
       if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
-        [[ " ${JOB[lost_nodes]:-} " == *" $fh "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$fh"
-        JOB[lost_actions]+="${LAST_ACTION} ${LAST_ARGS};"
+        lost_add "$fh" "$(last_call)"
       fi
       if [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; } \
         || { [ "$CONN_LOST" = 1 ] && [ "${LAST_ACTION#* }" = watch ]; }; then
         blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}; held[$fh]=1
         if [ -z "$RB_BLOCK_NODE" ]; then
           RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
-          RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}" RB_BLOCK_REASON=no_answer
+          RB_BLOCK_NODE=$fh RB_BLOCK_CMD=$(last_cmd) RB_BLOCK_REASON=no_answer
           # the job's connection to that node is gone (M-03): the rollback needs the passwords again there
           [ "$CONN_LOST" = 1 ] && RB_BLOCK_REASON=connection_gone
         fi
@@ -4353,7 +4357,7 @@ finish() {   # finish <status>
   esac
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
-    local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-${LAST_ACTION#* } ${LAST_ARGS}}
+    local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-$(last_cmd)}
     JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200) JOB[blocked_reason]=${RB_BLOCK_REASON:-no_answer}
     case ${JOB[blocked_reason]} in
       connection_gone) JOB[error_action]="The connection to $bn is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
@@ -4721,7 +4725,7 @@ for i in "${!S_ID[@]}"; do
     # still run there is checked by the rollback first, as for a lost connection
     state_full
     if [ "$NO_RESULT" = 1 ] && may_still_run "${LAST_ACTION#* }"; then
-      JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+      lost_add "${LAST_ACTION%% *}" "$(last_call)"
     fi
     FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} could not be followed: $FAIL_MSG"
     FAIL_CODE=state_write_failed
@@ -4744,24 +4748,24 @@ for i in "${!S_ID[@]}"; do
   elif [ "$TIMED_OUT" = 1 ]; then
     if may_still_run "${LAST_ACTION#* }"; then FAIL_CODE=no_response; FAIL_MSG="no answer in time: $FAIL_MSG"
       # as for a broken connection: a later rollback checks first that the command no longer runs there
-      JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+      lost_add "${LAST_ACTION%% *}" "$(last_call)"
     else FAIL_CODE=no_answer; FAIL_MSG="no answer in time from ${LAST_ACTION%% *} (${LAST_ACTION#* }), taken as a lost connection: $FAIL_MSG"
     fi
   elif [ "$CONN_LOST" = 1 ] && [ "${LAST_ACTION#* }" = watch ]; then
     # the connection to a stopped node of the group, watched while the old master was not active, is gone (M-03):
     # nothing of the job runs there, but the rollback cannot log in there again: blocked as well
     FAIL_CODE=connection_lost; STOP_BLOCKED=1
-    lost_add "${LAST_ACTION%% *}" "${LAST_ACTION} ${LAST_ARGS}"
+    lost_add "${LAST_ACTION%% *}" "$(last_call)"
   elif [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; then
     # a lost connection, or another ssh failure, under a command that may still run there (V6): blocked
     FAIL_CODE=connection_lost; [ "$CONN_LOST" = 1 ] || FAIL_CODE=ssh_failed
     STOP_BLOCKED=1
     # added to what is there (the nodes started with the old master whose stop got no answer, fr_wait_master)
-    lost_add "${LAST_ACTION%% *}" "${LAST_ACTION} ${LAST_ARGS}"
+    lost_add "${LAST_ACTION%% *}" "$(last_call)"
     FAIL_MSG="no result from ${LAST_ACTION%% *} while ${LAST_ACTION#* } ran; it may still be running there: $FAIL_MSG"
   elif [ "$NO_RESULT" = 1 ]; then
     # a quick command: rolled back; a node whose connection is gone keeps its lines for a later rollback
-    if [ "$CONN_LOST" = 1 ]; then FAIL_CODE=connection_lost; JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+    if [ "$CONN_LOST" = 1 ]; then FAIL_CODE=connection_lost; lost_add "${LAST_ACTION%% *}" "$(last_call)"
     else FAIL_CODE=ssh_failed
     fi
   fi
