@@ -4627,6 +4627,8 @@ ha_status (Json::Value &request, Json::Value &response)
     }
   response["rollback_result"] = job["rollback_result"];
   response["rollback_warnings"] = job["rollback_warnings"];
+  response["run_warnings"] = job["run_warnings"];	/* the run went on past something it took as done (an old master's
+							   heartbeat start that ended with an error while it is active) */
   /* what the job has changed so far, in order (nothing is undone by itself) */
   Json::Value changes (Json::arrayValue);
   for (const string &cl : split (state_of (dir, "changes"), '\n'))

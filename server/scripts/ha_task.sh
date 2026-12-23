@@ -2624,11 +2624,26 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
     case ${S_ID[$i]} in full_start_master|full_start_new) ;; *) continue ;; esac
     [ "${S_NODE[$i]}" = "$h" ] || continue
     bg_result "$h" "$TAG.$((i + 1))" && continue
-    # the old master became active (full_wait_master: every database of the job active there): a start that ended with
-    # an error, or whose end cannot be read any more, is taken as started (node adding and the group restart alike).
-    # Not a cancel (130) or a lost connection (255)
+    # the old master became active (full_wait_master): a start that ended with an error, or whose end cannot be read any
+    # more, is taken as started (node adding and the group restart alike) when every database of the job is still
+    # active there now: a heartbeat start that fails after its servers came up stops the HA processes again
+    # (us_hb_deactivate), so the active seen before its end is not enough. An end that full_master_server read was
+    # over before that active. Not a cancel (130) or a lost connection (255)
     if [ "$h" = "$MASTER_HOST" ] && [ "$RC" != 130 ] && [ "$RC" != 255 ]; then
-      log "$h: its cubrid heartbeat start ended with an error, but it became active: taken as started ($(one_line "$OUT" | tail -c 300))"; continue
+      local hbend db notact=""
+      hbend=$(one_line "$OUT" | tail -c 300)
+      if [ "${FR_MASTER_HB_END_TAG:-}" != "$TAG.$((i + 1))" ]; then
+        if on_node "$h" 120 0 mode "${D[@]}"; then
+          for db in "${D[@]}"; do mode_is "$OUT" "$db" active || notact+=" $db"; done
+        else notact=" (its state could not be read: $(call_why))"
+        fi
+      fi
+      if [ -z "$notact" ]; then
+        log "$h: its cubrid heartbeat start ended with an error, but it is active: taken as started ($hbend)"
+        JOB[run_warnings]+="${JOB[run_warnings]:+; }$h: its cubrid heartbeat start ended with an error ($hbend), but its databases are active: taken as started"
+        job_write; continue
+      fi
+      fail command_failed "$h: cubrid heartbeat start failed ($hbend), and $h is not active any more:$notact"; return 1
     fi
     { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   done
@@ -4459,8 +4474,7 @@ if [ "$ACTION" = rollback ]; then
     if [ -s "$JOB_DIR/inflight" ]; then
       read -r ih ia irest < "$JOB_DIR/inflight"
       if [ -n "${ih:-}" ] && ! is_abandoned "$ih" && may_still_run "$ia"; then
-        [[ " ${JOB[lost_nodes]:-} " == *" $ih "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$ih"
-        JOB[lost_actions]+="$ih $ia${irest:+ $irest};"
+        lost_add "$ih" "$ih $ia${irest:+ $irest}"
         log "the job was interrupted while $ih ran $ia: checked there before its undo"
       fi
       rm -f "$JOB_DIR/inflight"
