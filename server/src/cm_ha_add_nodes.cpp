@@ -21,10 +21,11 @@
  *
  * The work is done by $CUBRID/share/cms/ha_task.sh. The manager
  *   - checks the shape of the request (names, paths, ports),
- *   - checks that the scripts are the files of this build (sha256) and that nobody else can write them,
+ *   - checks that the script is the file of this build (sha256) and that nobody else can write it,
  *   - takes the job lock and makes the job folder $CUBRID/tmp/ha_add_nodes/<uuid>,
  *   - logs in to every node with the OpenSSH client of this server: one ControlMaster per node. The password
- *     goes to ssh through a FIFO that ha_askpass.sh reads, once, and is not kept anywhere after the login,
+ *     goes to ssh through a FIFO that ha_task.sh reads in its askpass mode, once, and is not kept anywhere after
+ *     the login,
  *   - starts the script with arguments only (no password), detached from the manager. The script reaches the
  *     nodes through the ControlMasters, with the ssh settings file the manager wrote for this run,
  *   - reads the script's files for the status, and sends it SIGTERM to cancel.
@@ -287,20 +288,6 @@ namespace
     return cubrid_dir () + "/share/cms/ha_task.sh";
   }
 
-  string watch_path ()
-  {
-    return cubrid_dir () + "/share/cms/ha_watch.sh";
-  }
-
-  string node_script_path ()
-  {
-    return cubrid_dir () + "/share/cms/ha_node.sh";
-  }
-
-  string askpass_path ()
-  {
-    return cubrid_dir () + "/share/cms/ha_askpass.sh";
-  }
 
   string to_hex (const unsigned char *d, size_t n)
   {
@@ -1557,7 +1544,7 @@ namespace
   /* the manager's environment for ssh: nothing that changes how ssh asks or what it reaches, plus `extra` */
   vector<string> ssh_env (const vector<string> &extra)
   {
-    const char *drop[] = { "SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=", "SSH_AUTH_SOCK=", "DISPLAY=", "HA_ASKPASS_FIFO=",
+    const char *drop[] = { "SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=", "SSH_AUTH_SOCK=", "DISPLAY=", "HA_ASKPASS_FIFO=", "HA_TASK_MODE=",
       "LC_ALL=", "LANG=", "LANGUAGE="
     };
     vector<string> env;
@@ -2046,7 +2033,8 @@ namespace
 
   /*
    * Step 3: the one login of a node. ssh starts as a ControlMaster in a session without a terminal and asks
-   * for the password through ha_askpass.sh, which reads the FIFO named in HA_ASKPASS_FIFO. The FIFO is opened
+   * for the password through ha_task.sh in its askpass mode (HA_TASK_MODE=askpass), which reads the FIFO named in
+   * HA_ASKPASS_FIFO. The FIFO is opened
    * without blocking: no reader (askpass not called: ssh failed earlier) never holds the manager. The password
    * is written once. A second reader after that means the server asked for something more (a one-time code, a
    * new password): nothing is answered and ssh is stopped. The password is wiped in every case.
@@ -2076,8 +2064,8 @@ namespace
     vector<string> opts = node_opts (cfg, *r, true);
     argv.insert (argv.end (), opts.begin (), opts.end ());
     argv.push_back (target (*r));
-    vector<string> env = ssh_env ({ "SSH_ASKPASS=" + askpass_path (), "SSH_ASKPASS_REQUIRE=force", "DISPLAY=x",
-				    "HA_ASKPASS_FIFO=" + fifo
+    vector<string> env = ssh_env ({ "SSH_ASKPASS=" + script_path (), "SSH_ASKPASS_REQUIRE=force", "DISPLAY=x",
+				    "HA_TASK_MODE=askpass", "HA_ASKPASS_FIFO=" + fifo
 				  });
     spawn_opts o;
     o.out_fd = log_fd;
@@ -2451,7 +2439,7 @@ namespace
       {
 	return fail ("local_ssh_missing", "this server has no " + missing);
       }
-    string sc = check_script (askpass_path (), HA_ASKPASS_SHA256, NULL, &why);
+    string sc = check_script (script_path (), HA_TASK_SHA256, NULL, &why);
     if (!sc.empty ())
       {
 	return fail (sc, why);
@@ -2714,7 +2702,7 @@ case "$sh_" in
 esac
 printf '%s\n' "$e"
 c=$(printf '%s\n' "$e" | sed -n 's/^CUBRID=//p' | head -1)
-f="$c/share/cms/ha_node.sh"
+f="$c/share/cms/ha_task.sh"
 if [ -n "$c" ] && [ -f "$f" ]; then
   rf=$(readlink -f "$f")
   if command -v sha256sum >/dev/null 2>&1; then echo "NODE_SCRIPT_SHA256=$(sha256sum "$rf" | cut -d' ' -f1)"; else echo "NODE_SCRIPT_SHA256=no_tool"; fi
@@ -2808,7 +2796,7 @@ echo "CHECK_DONE=yes"
     (*kv)["CUBRID_REL"] = rel;
     (*kv)["VERSION"] = version_in (rel);
     string local_script;
-    read_file (node_script_path (), &local_script);
+    read_file (script_path (), &local_script);
     if ((*kv)["CHECK_DONE"] != "yes")
       {
 	if (rc == 255 || rc == -2)
@@ -2830,24 +2818,24 @@ echo "CHECK_DONE=yes"
       }
     else if ((*kv)["NODE_SCRIPT_SHA256"] == "missing")
       {
-	set_error (r, "node_script_missing", (*kv)["CUBRID"] + "/share/cms/ha_node.sh is missing");
+	set_error (r, "node_script_missing", (*kv)["CUBRID"] + "/share/cms/ha_task.sh is missing");
       }
     else if ((*kv)["NODE_SCRIPT_SHA256"] == "no_tool")
       {
 	/* the node script cannot be checked: not taken as changed */
 	set_error (r, "node_tool_missing", "sha256sum (coreutils) is not installed on the node: the node script cannot be checked");
       }
-    else if ((*kv)["NODE_SCRIPT_SHA256"] != HA_NODE_SHA256)
+    else if ((*kv)["NODE_SCRIPT_SHA256"] != HA_TASK_SHA256)
       {
 	/* both read the same way (quotes and blanks around the value do not count) */
 	string theirs = script_version_in ("SCRIPT_VERSION=" + (*kv)["NODE_SCRIPT_VERSION"]), ours = script_version_in (local_script);
 	if (theirs != ours)
 	  {
-	    set_error (r, "node_script_version_mismatch", "ha_node.sh is version " + theirs + ", this server has " + ours);
+	    set_error (r, "node_script_version_mismatch", "ha_task.sh is version " + theirs + ", this server has " + ours);
 	  }
 	else
 	  {
-	    set_error (r, "node_script_tampered", (*kv)["CUBRID"] + "/share/cms/ha_node.sh is not the package's file");
+	    set_error (r, "node_script_tampered", (*kv)["CUBRID"] + "/share/cms/ha_task.sh is not the package's file");
 	  }
       }
     else if (!bad_perm.empty ())
@@ -2929,7 +2917,7 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
     }
   if (r.code == "ok")
     {
-      string sc = check_script (askpass_path (), HA_ASKPASS_SHA256, NULL, &why);
+      string sc = check_script (script_path (), HA_TASK_SHA256, NULL, &why);
       if (!sc.empty ())
 	{
 	  r.code = sc;
@@ -3404,7 +3392,7 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
   string job_kind = job_in;	/* add_nodes | restart; a rollback or cleanup takes the one of its job (below) */
   vector<node_in> news, olds;
   string bad, why;
-  int script_fd = -1, watch_fd = -1;
+  int script_fd = -1;
   string lock_prev;
   bool ok_new = read_nodes (request, "new_nodes", true, &news, &bad);
   bool ok_old = ok_new && read_nodes (request, "existing_nodes", false, &olds, &bad);
@@ -3418,7 +3406,6 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
     wipe_nodes (olds);
     wipe_nodes (all);
     close_fd (&script_fd);
-    close_fd (&watch_fd);
     return fail_resp (response, note);
   };
   /* a failure with a code: what the screen shows per cause */
@@ -3460,21 +3447,10 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
     {
       return give_up ("CUBRID is not set for the manager, or its path has characters this feature does not support");
     }
-  /* the scripts of this build only; ha_task.sh and ha_watch.sh stay open and are run through these
-     descriptors (C4), so what was checked is what runs */
+  /* the script of this build only; ha_task.sh stays open and is run through this descriptor (C4), so what
+     was checked is what runs (the watch and the job; the node calls and askpass run the installed file, checked
+     here and on each node) */
   string sc = check_script (script_path (), HA_TASK_SHA256, &script_fd, &why);
-  if (sc.empty ())
-    {
-      sc = check_script (watch_path (), HA_WATCH_SHA256, &watch_fd, &why);
-    }
-  if (sc.empty ())
-    {
-      sc = check_script (node_script_path (), HA_NODE_SHA256, NULL, &why);
-    }
-  if (sc.empty ())
-    {
-      sc = check_script (askpass_path (), HA_ASKPASS_SHA256, NULL, &why);
-    }
   if (!sc.empty ())
     {
       return give_up_code (sc, why);
@@ -4082,10 +4058,11 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
       undo_start ();
       return give_up_job_dir ("cannot write " + dir + "/node_checks", e);
     }
-  /* C4: the script runs as the child of the watcher, which logs out of every node when the script ends. Both
-     run from the descriptors they were checked through: the watcher is 4, the script it starts is 3. */
-  vector<string> argv = { "/dev/fd/4", "--ssh-config", ls.cfg, "--cp-dir", ls.ctl_dir, "--", action, "--job-dir", dir,
-    "--ssh-config", ls.cfg, "--node-script-sha256", HA_NODE_SHA256
+  /* C4: the job runs as the child of the watch (ha_task.sh --watch), which logs out of every node when the job
+     ends. Both run from the descriptor the file was checked through: the watch from 4, the job it starts from 3
+     (the same file; 4 is there too so that the dba passwords' pipe stays 5). */
+  vector<string> argv = { "/dev/fd/4", "--watch", "--ssh-config", ls.cfg, "--cp-dir", ls.ctl_dir, "--", action, "--job-dir", dir,
+    "--ssh-config", ls.cfg, "--node-script-sha256", HA_TASK_SHA256
   };
   argv.insert (argv.end (), args.begin (), args.end ());
   int pw_pipe[2] = { -1, -1 };
@@ -4149,14 +4126,13 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
   int exec_error = 0;
   spawn_opts so;
   so.keep_fd = script_fd;
-  so.keep_fd2 = watch_fd;
+  so.keep_fd2 = script_fd;
   so.keep_fd3 = pw_pipe[0];
   so.detach_twice = true;
   so.detached = &watcher;
   so.exec_error = &exec_error;
   pid_t pid = spawn (argv, so);
   close_fd (&script_fd);
-  close_fd (&watch_fd);
   close_fd (&pw_pipe[0]);
   int st = 0;
   bool spawned = pid > 0 && child_ended (pid, &st, true) != 0 && watcher > 0 && exec_error == 0;
@@ -4192,7 +4168,7 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
       /* the watcher could not be started, or it ended before the script wrote a state: nothing runs */
       undo_start ();
       return fail_resp (response, spawned ? "the script ended before it wrote its first state"
-			: string ("cannot start ") + watch_path () + (exec_error != 0 ? string (": ") + strerror (exec_error) : string ("")));
+			: string ("cannot start ") + script_path () + (exec_error != 0 ? string (": ") + strerror (exec_error) : string ("")));
     }
   LOG_INFO ("ha_task: %s %s job %s started", job_kind.c_str (), action.c_str (), uuid.c_str ());
   response["uuid"] = uuid;
