@@ -2099,7 +2099,7 @@ st_new_ha_start() {   # <no> <host> [bg]: bg (full restart) starts heartbeat in 
   undo_add "$no" "$h" ha_stop
   if [ "$bg" = bg ]; then
     BG_PENDING[$h]="$TAG.$no"
-    on_node "$h" 60 0 ha_start_bg "$TAG.$no" || { fail command_failed "$h: cubrid heartbeat start could not be started: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    on_node "$h" 60 0 ha_start_bg "$TAG.$no" || { bg_not_started "$h"; fail command_failed "$h: cubrid heartbeat start could not be started: $(one_line "$OUT" | tail -c 300)"; return 1; }
     return 0
   fi
   start_cmd "$h" "$(join_by , "${D[@]}")" ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
@@ -2338,7 +2338,8 @@ wait_active() {
 # to-be-master (B-04); 3: the job's connection to the old master or to a watched node is gone (M-03; FR_GONE_NODE,
 # also when a takeover was seen at the same time: the gone connection comes first): every node started with it (and
 # a node that took the master over) is stopped (heartbeat and cub_master), so none of them takes the master over
-# unwatched later (a restored node may lag); the old master is left as it is for the diagnosis. OUT says what
+# unwatched later (a restored node may lag); the old master is left as it is for the diagnosis (rc 3 in a run: its
+# heartbeat start not read yet is ended when the job stops, bg_pending_kill). OUT says what
 # happened; FR_STALL (job file: stalled_*) records it. 130: cancelled.
 # FR_ALSO_WATCH: the other nodes of the group, stopped now (U12): watched as well while the old master is not active;
 # one that became master or to-be-master on its own (a reboot: cubrid service start) is stopped with the others
@@ -2439,7 +2440,12 @@ fr_wait_master() {
   # (master_start_stalled), a gone connection (connection_lost) says them in its message
   [ $rc = 2 ] && { JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write; }
   [ -n "$WA_TAKEOVER" ] && log "full start: $note: its HA was stopped"
-  OUT="$note. The nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}, the others were not started, and $mh is left as it is"
+  # rc 3 in a run (full_wait_master): the old master's heartbeat start that was not read yet (BG_PENDING) is ended
+  # when the job stops (bg_pending_kill says how): it is not "left as it is". The stall (2) and a rollback's
+  # group_start (no BG_PENDING) leave it
+  local left=", and $mh is left as it is"
+  [ $rc = 3 ] && [ -n "${BG_PENDING[$mh]:-}" ] && left=""
+  OUT="$note. The nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}, the others were not started$left"
   return $rc
 }
 
@@ -2512,12 +2518,17 @@ fr_recheck_down() {
   return 0
 }
 
-# ms_not_started <old master>: its background heartbeat start was refused with an answer, or not sent (no connection,
-# the undo log not written): not started, the group is down there as well (master_start_at cleared). Without an
-# answer to a call that was sent it may have started: kept
+# bg_not_started <host>: its background heartbeat start was refused with an answer, or not sent (no connection, the
+# undo log not written): not started, out of BG_PENDING (a stop does not end or report it). Without an answer to a
+# call that was sent it may have started: kept (1)
+bg_not_started() {
+  { [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ]; }; } && return 1
+  unset "BG_PENDING[$1]"
+}
+# ms_not_started <old master>: as bg_not_started; not started: the group is down there as well (master_start_at cleared)
 ms_not_started() {
-  { [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ]; }; } && return 0
-  unset "BG_PENDING[$1]"; JOB[master_start_at]=""; job_write
+  bg_not_started "$1" || return 0
+  JOB[master_start_at]=""; job_write
 }
 st_full_start_master() {   # <no>
   local h specs=()
