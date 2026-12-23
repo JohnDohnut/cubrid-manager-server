@@ -80,15 +80,6 @@
 # build identifier: bump the last part whenever this file changes (a node's copy is compared with this server's)
 SCRIPT_VERSION=5.0.0-20261223.1
 
-# =========================================================================== askpass mode
-# SSH_ASKPASS for the manager's ssh logins (the manager sets HA_TASK_MODE=askpass for them): prints what the manager
-# writes once into the FIFO named by HA_ASKPASS_FIFO. Fails when the variable is empty or nothing comes within 20 s.
-if [ "${HA_TASK_MODE:-}" = askpass ]; then
-  [ -n "${HA_ASKPASS_FIFO:-}" ] || exit 1
-  [ -p "$HA_ASKPASS_FIFO" ] || exit 1
-  exec timeout 20 cat -- "$HA_ASKPASS_FIFO"
-fi
-
 # =========================================================================== node mode
 # The node side of the job: one action per call on an HA node (or on this server), started by
 # "ssh <node> <$CUBRID>/share/cms/ha_task.sh --node" with the call on stdin (see node_main).
@@ -1617,6 +1608,16 @@ exit $?
 }
 fi
 
+# =========================================================================== askpass mode
+# SSH_ASKPASS for the manager's ssh logins (the manager sets HA_TASK_MODE=askpass for them): prints what the manager
+# writes once into the FIFO named by HA_ASKPASS_FIFO. Fails when the variable is empty or nothing comes within 20 s.
+# After --node and --watch: an explicit mode argument wins over a variable left in the environment.
+if [ "${HA_TASK_MODE:-}" = askpass ]; then
+  [ -n "${HA_ASKPASS_FIFO:-}" ] || exit 1
+  [ -p "$HA_ASKPASS_FIFO" ] || exit 1
+  exec timeout 20 cat -- "$HA_ASKPASS_FIFO"
+fi
+
 # =========================================================================== the job
 {
 PROG=ha_task.sh
@@ -3006,7 +3007,7 @@ READ
   cv=$(kv "$v" CUBRID_VERSION)
   if [ -n "$cv" ] && [ "$cv" != "$VERSION" ]; then fail version_mismatch "$h: CUBRID $cv, this server $VERSION"; return 1; fi
   if [ "$sh" != "$NODE_SHA" ]; then
-    fail node_script_tampered "$h: its node script differs from this server's (sha256 $sh, node script version $sv there, $sv_l here)"
+    fail node_script_tampered "$h: its node script differs from this server's (sha256 $sh, node script version ${sv:-unknown} there, ${sv_l:-unknown} here)"
     return 1
   fi
   # owned by the account or root; no other write; group write only when the group is the script owner's primary

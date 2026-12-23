@@ -1541,6 +1541,21 @@ namespace
     return "";
   }
 
+  /* the manager's environment for the job (watch, job, this server's node calls): without the askpass variables,
+     which would turn ha_task.sh into its askpass mode */
+  vector<string> job_env ()
+  {
+    vector<string> env;
+    for (char **e = environ; e != NULL && *e != NULL; e++)
+      {
+	if (strncmp (*e, "HA_TASK_MODE=", 13) != 0 && strncmp (*e, "HA_ASKPASS_FIFO=", 16) != 0)
+	  {
+	    env.push_back (*e);
+	  }
+      }
+    return env;
+  }
+
   /* the manager's environment for ssh: nothing that changes how ssh asks or what it reaches, plus `extra` */
   vector<string> ssh_env (const vector<string> &extra)
   {
@@ -2829,6 +2844,9 @@ echo "CHECK_DONE=yes"
       {
 	/* both read the same way (quotes and blanks around the value do not count) */
 	string theirs = script_version_in ("SCRIPT_VERSION=" + (*kv)["NODE_SCRIPT_VERSION"]), ours = script_version_in (local_script);
+	/* an older package's file has no version line */
+	theirs = theirs.empty () ? "unknown" : theirs;
+	ours = ours.empty () ? "unknown" : ours;
 	if (theirs != ours)
 	  {
 	    set_error (r, "node_script_version_mismatch", "ha_task.sh is version " + theirs + ", this server has " + ours);
@@ -4124,7 +4142,9 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
     }
   pid_t watcher = -1;
   int exec_error = 0;
+  vector<string> env = job_env ();
   spawn_opts so;
+  so.env = &env;
   so.keep_fd = script_fd;
   so.keep_fd2 = script_fd;
   so.keep_fd3 = pw_pipe[0];
