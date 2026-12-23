@@ -4259,12 +4259,27 @@ ha_status (Json::Value &request, Json::Value &response)
       job["error"] = "interrupted";
       /* a plan changes nothing; a cleanup only removes the databases the job kept (a second one removes the rest) */
       string act = job["action"];
-      job["message"] = "the job stopped without finishing (killed) " + at
-	+ (act == "plan" ? string ("; a plan changes nothing on the nodes")
-	   : act == "cleanup" ? string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
-	   : string ("; what it changed so far stays until it is rolled back"));
-      job["error_action"] = act == "plan" ? string ("Run the plan again.")
+      string tail = act == "plan" ? string ("; a plan changes nothing on the nodes")
+	: act == "cleanup" ? string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
+	: string ("; what it changed so far stays until it is rolled back");
+      string again = act == "plan" ? string ("Run the plan again.")
 	: act == "cleanup" ? string ("Run the cleanup again: it removes the kept folders that are left.") : action_of ("interrupted");
+      /* the job folder cannot be written (read-only, or its disk is full): the script could not record its end there
+         either, so the message does not say it was killed, and the folder has to be writable before anything else */
+      auto unwritable = [&] ()
+      {
+	job["message"] = "the job stopped without recording its end (its folder " + dir
+	  + " cannot be written: read-only or full) " + at + tail;
+	again[0] = (char) tolower ((unsigned char) again[0]);
+	job["error_action"] = "Make " + dir + " writable again (free space on its disk, or a read-only mount), then " + again;
+      };
+      job["message"] = "the job stopped without finishing (killed) " + at + tail;
+      job["error_action"] = again;
+      bool ro = access (dir.c_str (), W_OK) != 0 || access ((dir + "/job").c_str (), W_OK) != 0;
+      if (ro)
+	{
+	  unwritable ();
+	}
       job["ended_at"] = std::to_string ((long) time (NULL));
       string text;
       for (const auto &kv : job)
@@ -4274,6 +4289,10 @@ ha_status (Json::Value &request, Json::Value &response)
       if (!write_file (dir + "/job.tmp.status", text, 0600) || rename ((dir + "/job.tmp.status").c_str (), (dir + "/job").c_str ()) != 0)
 	{
 	  unlink ((dir + "/job.tmp.status").c_str ());
+	  if (!ro)
+	    {
+	      unwritable ();	/* a full disk: the folder looked writable */
+	    }
 	}
     }
   /* the watcher does this when the script ends, unless it died itself. Not while the script still runs: it writes

@@ -2204,7 +2204,12 @@ bg_pending_kill() {   # the flags of the call that stopped the job are kept (the
     fi
     # an end already there is only read (nothing is ended); only a start that still runs, or no answer, is ended
     on_node "$h" 60 0 ha_start_result "$t"
-    if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$' || [ "$OUT" = NOT_STARTED ]; then
+    # no result files there: the call that starts it got no answer and had not started it (yet), so nothing is ended
+    if [ "$OUT" = NOT_STARTED ]; then
+      unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start was not started yet (its call got no answer: it may still start there)"
+      BGK_NOTE+="${BGK_NOTE:+, }$h not started yet (no answer to its start call)"; continue
+    fi
+    if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$'; then
       unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start had ended ($(printf '%s\n' "$OUT" | grep '^RC ' | tail -1))"
       BGK_NOTE+="${BGK_NOTE:+, }$h had ended"; continue
     fi
